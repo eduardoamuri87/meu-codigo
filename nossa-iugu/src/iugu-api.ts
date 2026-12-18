@@ -163,6 +163,64 @@ export async function iuguList<T>(
   return { totalItems, items: items.slice(0, max), truncated: start + items.length < totalItems };
 }
 
+/**
+ * Varredura completa por data de criação. Medido na escola (dez/2026): as
+ * listagens do iugu não passam de 200 resultados por consulta (start=200 dá
+ * HTTP 400), sem filtro de data /v1/subscriptions corta em 49, e a ordenação
+ * só muda qual fatia de 200 vem. Por isso consultamos janelas anuais de
+ * created_at desde `fromYear` e dividimos ao meio a janela que bater em 200.
+ * Assim vieram as 361 assinaturas da escola em 12 chamadas, cobrindo todas as
+ * 284 citadas nas faturas de 13 meses.
+ */
+export const SWEEP_CAP = 200;
+
+export async function iuguSweepByCreatedAt<T extends { id: string }>(
+  path: string,
+  query: Query,
+  { fromYear = 2021 }: { fromYear?: number } = {},
+): Promise<{ items: T[]; calls: number; janelasDivididas: number }> {
+  const deadline = new Deadline();
+  const iso = (d: Date) => d.toISOString().slice(0, 10);
+  const byId = new Map<string, T>();
+  let calls = 0;
+  let janelasDivididas = 0;
+
+  const window = async (from: string, to: string): Promise<void> => {
+    const got: T[] = [];
+    for (let start = 0; start < SWEEP_CAP; start += 100) {
+      calls++;
+      const r = await iuguRequest<ListResponse<T>>("GET", path, {
+        query: { ...query, created_at_from: from, created_at_to: to, limit: 100, start },
+        deadline,
+      });
+      const items = r.items ?? [];
+      got.push(...items);
+      if (items.length < 100) break;
+    }
+    const a = Date.parse(from);
+    const b = Date.parse(to);
+    if (got.length >= SWEEP_CAP && b > a) {
+      janelasDivididas++;
+      const mid = new Date(Math.floor((a + b) / 2 / 864e5) * 864e5);
+      await window(from, iso(mid));
+      await window(iso(new Date(mid.getTime() + 864e5)), to);
+      return;
+    }
+    if (got.length >= SWEEP_CAP) {
+      console.warn(`[iugu] ${path}: mais de ${SWEEP_CAP} itens criados em ${from}; alguns podem faltar.`);
+    }
+    for (const it of got) byId.set(it.id, it);
+  };
+
+  const now = new Date();
+  const end = iso(new Date(now.getTime() + 864e5));
+  for (let y = fromYear; y <= now.getUTCFullYear(); y++) {
+    const to = `${y}-12-31` < end ? `${y}-12-31` : end;
+    await window(`${y}-01-01`, to);
+  }
+  return { items: [...byId.values()], calls, janelasDivididas };
+}
+
 /** Roda `fn` sobre `items` com no máximo `limit` requests simultâneas. */
 export async function mapLimit<A, B>(items: A[], limit: number, fn: (a: A) => Promise<B>): Promise<B[]> {
   const out: B[] = new Array(items.length);

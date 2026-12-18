@@ -27,15 +27,16 @@ Valores entram e saem em reais. Reembolso e exclusão definitiva ficaram de fora
 
 Lições do DSM e da própria escola:
 
-- A listagem `/v1/subscriptions` do iugu devolve só parte das assinaturas, e o `status_filter`
-  não é confiável. Na escola (dez/2026) a listagem trouxe 49, contra 284 assinaturas citadas nas
-  faturas de 13 meses. `list_nossa_subscriptions` junta a listagem com as citadas nas faturas.
+- **Listagens do iugu com teto:** nenhuma consulta de listagem passa de 200 resultados
+  (`start=200` dá HTTP 400), `/v1/subscriptions` sem filtro de data corta em 49, e a ordenação só
+  muda qual fatia vem. O `status_filter` também não é confiável. Por isso `list_nossa_subscriptions`
+  e `list_nossa_customers` varrem por janelas anuais de data de criação desde 2021 (a escola nasceu
+  em 2021), dividindo ao meio a janela que bater em 200. Na escola (dez/2026) vieram 361 assinaturas
+  (200 ativas, 161 suspensas) em 12 chamadas, cobrindo todas as 284 citadas nas faturas de 13 meses.
+  É a causa real do "4 de 8" que o DSM viu.
 - **Limite de taxa do iugu:** ler ~240 assinaturas pelo id de uma vez fez o iugu bloquear
-  `/v1/subscriptions/:id` por 51 minutos (HTTP 429, `Retry-After: 3070`); as listagens seguiram
-  respondendo. Por isso o conector lê pelo id no máximo `max_reads` (padrão 40) por chamada,
-  uma por vez, guarda 12h em cache, e no primeiro 429 para de ler até o iugu liberar. As
-  assinaturas ainda não lidas voltam com `inferida: true`, montadas a partir da última fatura
-  ("provavelmente ativa" se ela vence há até 45 dias ou no futuro). Chamar de novo completa o cache.
+  `/v1/subscriptions/:id` por 51 minutos (HTTP 429, `Retry-After: 3070`). Por isso leituras pelo id
+  são poucas, uma por vez, com cache de 12h, e no primeiro 429 o conector para e diz quando libera.
 - Em `/v1/customers` o `totalItems` é o tamanho da página, não o total; o conector não confia nele.
 - Cartão salvo só existe se o cliente marcar "Usar este cartão de crédito em cobranças futuras"
   ao pagar uma fatura.
