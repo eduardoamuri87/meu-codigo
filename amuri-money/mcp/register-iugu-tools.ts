@@ -598,20 +598,22 @@ export function registerIuguTools(server: McpServer) {
       annotations: READ,
     },
     async ({ status, customer_id, plan_identifier, query, include_payment_method, max, start }) => {
+      // O status_filter da Iugu não é confiável para assinaturas, e a conta tem
+      // histórico longo de assinaturas suspensas/expiradas. Filtrar só a
+      // primeira página (100) perdia ativas que estavam mais adiante. Quando há
+      // filtro de status ou plano, varre todas as páginas e filtra aqui.
+      const localFilter = !!status || !!plan_identifier;
       const res = await iuguList<IuguSubscription>(
         "/v1/subscriptions",
-        {
-          status_filter: status === "ativa" ? "active" : status === "suspensa" ? "suspended" : undefined,
-          customer_id,
-          query,
-        },
-        { max, start },
+        { customer_id, query },
+        localFilter ? { max: 5000, start: 0 } : { max, start },
       );
       let subs = res.items;
       if (plan_identifier) subs = subs.filter((s) => s.plan_identifier === plan_identifier);
-      // Confere o status aqui também, caso a API ignore o filtro.
       if (status === "ativa") subs = subs.filter((s) => !s.suspended);
       if (status === "suspensa") subs = subs.filter((s) => s.suspended);
+      const filtradas = subs.length;
+      if (localFilter) subs = subs.slice(start, start + max);
 
       let customers = new Map<string, IuguCustomer | null>();
       if (include_payment_method) {
@@ -625,7 +627,14 @@ export function registerIuguTools(server: McpServer) {
           ? { pagamento: paymentSummary(customers.get(s.customer_id ?? "") ?? null) }
           : {}),
       }));
-      return textResult({ count: out.length, totalNaIugu: res.totalItems, haMais: res.truncated, subscriptions: out });
+      return textResult({
+        count: out.length,
+        totalFiltradas: localFilter ? filtradas : undefined,
+        varridas: res.items.length,
+        totalNaIugu: res.totalItems,
+        haMais: localFilter ? res.truncated || start + max < filtradas : res.truncated,
+        subscriptions: out,
+      });
     },
   );
 

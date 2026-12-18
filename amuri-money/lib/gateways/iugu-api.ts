@@ -91,7 +91,23 @@ export async function iuguList<T>(
 
   const first = await page(start, Math.min(pageSize, max));
   const items = [...(first.items ?? [])];
-  const totalItems = first.totalItems ?? items.length;
+
+  if (first.totalItems == null) {
+    // Sem totalItems não dá para paralelizar: segue página a página até vir
+    // uma incompleta (antes, isso parava na primeira e perdia o resto).
+    let last = first.items ?? [];
+    let pages = 1;
+    while (last.length === pageSize && items.length < max && pages < MAX_PAGES) {
+      const r = await page(start + items.length, Math.min(pageSize, max - items.length));
+      last = r.items ?? [];
+      items.push(...last);
+      pages++;
+    }
+    const truncated = last.length === pageSize;
+    return { totalItems: items.length, items: items.slice(0, max), truncated };
+  }
+
+  const totalItems = first.totalItems;
   const wanted = Math.min(max, Math.max(totalItems - start, 0));
   const offsets: number[] = [];
   for (let off = start + pageSize; off < start + wanted && offsets.length < MAX_PAGES - 1; off += pageSize) {
