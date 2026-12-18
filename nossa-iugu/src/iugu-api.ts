@@ -14,6 +14,22 @@ import { Deadline, MAX_PAGES, REQUEST_TIMEOUT_MS } from "./http.js";
 // IUGU_BASE_URL só existe para testes locais com um iugu falso.
 const IUGU_BASE = process.env.IUGU_BASE_URL ?? "https://api.iugu.com";
 
+/**
+ * O iugu respondeu 429 e não dá para esperar dentro desta chamada. Medido na
+ * escola: depois de ~240 leituras de /v1/subscriptions/:id, Retry-After de
+ * 3070s (51 min) só nesse endpoint; as listagens continuaram respondendo.
+ */
+export class IuguRateLimitError extends Error {
+  constructor(
+    readonly retryAfterSec: number,
+    path: string,
+  ) {
+    super(
+      `Iugu: limite de requests atingido em ${path}. O iugu libera em ~${Math.ceil(retryAfterSec / 60)} min.`,
+    );
+  }
+}
+
 /** Tentativas extras de uma leitura que levou 429 (espera 2, 4, 8, 16s). */
 const RATE_LIMIT_RETRIES = 4;
 
@@ -76,6 +92,11 @@ export async function iuguRequest<T>(
     await resp.body?.cancel();
     if (waitMs >= budget - (Date.now() - started)) break;
     await new Promise((r) => setTimeout(r, waitMs));
+  }
+
+  if (resp.status === 429) {
+    const ra = Number(resp.headers.get("retry-after"));
+    throw new IuguRateLimitError(Number.isFinite(ra) && ra > 0 ? ra : 60, url.pathname);
   }
 
   const text = await resp.text();

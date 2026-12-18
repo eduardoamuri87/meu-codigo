@@ -25,12 +25,18 @@ com nomes `_nossa_` para não confundir quando os dois conectores estiverem liga
 
 Valores entram e saem em reais. Reembolso e exclusão definitiva ficaram de fora de propósito.
 
-Lições trazidas do DSM:
+Lições do DSM e da própria escola:
 
 - A listagem `/v1/subscriptions` do iugu devolve só parte das assinaturas, e o `status_filter`
-  não é confiável. `list_nossa_subscriptions` junta a listagem com as assinaturas citadas nas
-  faturas dos últimos 13 meses (lidas pelo id) e filtra do lado do conector. Por isso é lenta
-  (30 a 90s). A resposta diz de onde veio cada parte (`fontes`).
+  não é confiável. Na escola (dez/2026) a listagem trouxe 49, contra 284 assinaturas citadas nas
+  faturas de 13 meses. `list_nossa_subscriptions` junta a listagem com as citadas nas faturas.
+- **Limite de taxa do iugu:** ler ~240 assinaturas pelo id de uma vez fez o iugu bloquear
+  `/v1/subscriptions/:id` por 51 minutos (HTTP 429, `Retry-After: 3070`); as listagens seguiram
+  respondendo. Por isso o conector lê pelo id no máximo `max_reads` (padrão 40) por chamada,
+  uma por vez, guarda 12h em cache, e no primeiro 429 para de ler até o iugu liberar. As
+  assinaturas ainda não lidas voltam com `inferida: true`, montadas a partir da última fatura
+  ("provavelmente ativa" se ela vence há até 45 dias ou no futuro). Chamar de novo completa o cache.
+- Em `/v1/customers` o `totalItems` é o tamanho da página, não o total; o conector não confia nele.
 - Cartão salvo só existe se o cliente marcar "Usar este cartão de crédito em cobranças futuras"
   ao pagar uma fatura.
 
