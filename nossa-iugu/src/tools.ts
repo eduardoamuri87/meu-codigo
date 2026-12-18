@@ -379,6 +379,22 @@ async function findInvoice(ref: string): Promise<IuguInvoice> {
   throw new Error(`Fatura "${ref}" não encontrada (aceito id, URL da fatura ou order_id).`);
 }
 
+/**
+ * Assinaturas lidas pelo id ficam 15 minutos em memória: a varredura de
+ * list_nossa_subscriptions relê as mesmas ~240 a cada chamada. Só sucesso entra
+ * no cache; quem alterar uma assinatura por aqui invalida a dela.
+ */
+const SUB_CACHE_MS = 15 * 60_000;
+const subCache = new Map<string, { at: number; sub: IuguSubscription }>();
+
+async function getSubscriptionCached(id: string): Promise<IuguSubscription> {
+  const hit = subCache.get(id);
+  if (hit && Date.now() - hit.at < SUB_CACHE_MS) return hit.sub;
+  const sub = await iuguRequest<IuguSubscription>("GET", `/v1/subscriptions/${id}`);
+  subCache.set(id, { at: Date.now(), sub });
+  return sub;
+}
+
 async function getCustomerWithMethods(id: string): Promise<IuguCustomer> {
   const [c, pms] = await Promise.all([
     iuguRequest<IuguCustomer>("GET", `/v1/customers/${id}`),
@@ -421,9 +437,9 @@ async function discoverSubscriptions({ customer_id, months }: { customer_id?: st
   const missing = [
     ...new Set(invoices.map((i) => i.subscription_id).filter((x): x is string => !!x && !byId.has(x))),
   ];
-  const fetched = await mapLimit(missing, 8, (id) =>
-    iuguRequest<IuguSubscription>("GET", `/v1/subscriptions/${id}`).catch(() => null),
-  );
+  // Poucas por vez e com cache: na escola são ~240 ids, e 8 simultâneas
+  // estouraram o limite de taxa do iugu (429).
+  const fetched = await mapLimit(missing, 3, (id) => getSubscriptionCached(id).catch(() => null));
   let falhas = 0;
   for (const s of fetched) {
     if (s) byId.set(s.id, s);
@@ -794,6 +810,7 @@ export function registerTools(server: McpServer) {
         );
       }
       if (!s) throw new Error("Nada para alterar.");
+      subCache.delete(id);
       return textResult({ alterada: true, subscription: subscriptionOut(s, true) });
     },
   );
@@ -809,6 +826,7 @@ export function registerTools(server: McpServer) {
     },
     async ({ id }) => {
       const s = await iuguRequest<IuguSubscription>("POST", `/v1/subscriptions/${id}/suspend`);
+      subCache.delete(id);
       return textResult({ suspensa: !!s.suspended, subscription: subscriptionOut(s) });
     },
   );
@@ -823,6 +841,7 @@ export function registerTools(server: McpServer) {
     },
     async ({ id }) => {
       const s = await iuguRequest<IuguSubscription>("POST", `/v1/subscriptions/${id}/activate`);
+      subCache.delete(id);
       return textResult({ ativa: !s.suspended, subscription: subscriptionOut(s) });
     },
   );
