@@ -7,15 +7,20 @@ outro app no Fly, outro token iugu, outra URL. Nada é compartilhado com o amuri
 
 ## Ferramentas
 
-As mesmas 20 ferramentas do conector do DSM no amuri-money (`mcp/register-iugu-tools.ts`),
+As ferramentas do conector do DSM no amuri-money (`mcp/register-iugu-tools.ts`),
 com nomes `_nossa_` para não confundir quando os dois conectores estiverem ligados.
 
+- **Liberação financeira:** `get_nossa_invoice` mostra cada parcela com a data prevista em que o
+  dinheiro cai na conta, valor líquido, taxas, se já foi liberada (e quando) e se foi antecipada;
+  `list_nossa_invoices` traz um resumo (`liberacao`); `get_nossa_month` dá o liberado e o a liberar
+  no mês, parcela por parcela (como o `get_iugu_month` do DSM).
 - **Faturas:** `list_nossa_invoices` (qualquer status, incluindo `vencida`, filtro por cliente e
   por data de criação, pagamento ou vencimento), `get_nossa_invoice`, `create_nossa_invoice`,
   `update_nossa_invoice` (só rascunho), `duplicate_nossa_invoice` (segunda via: o iugu cancela a
   original), `cancel_nossa_invoice`, `send_nossa_invoice_email`. Onde se pede uma fatura, vale o
   id, a URL da fatura ou o `order_id`.
-- **Assinaturas:** `list_nossa_subscriptions`, `get_nossa_subscription` (com a forma de pagamento
+- **Assinaturas:** `list_nossa_subscriptions` (status ativa = cobrando, parada = não suspensa mas sem cobrar há
+  mais de 45 dias, suspensa), `get_nossa_subscription` (com a forma de pagamento
   padrão do cliente), `list_nossa_plans`, `create_nossa_subscription`, `update_nossa_subscription`
   (inclui troca de plano), `cancel_nossa_subscription` (suspende, reversível),
   `activate_nossa_subscription`.

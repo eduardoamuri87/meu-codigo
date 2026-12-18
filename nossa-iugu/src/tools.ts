@@ -44,6 +44,24 @@ type IuguInvoice = {
   items?: IuguItem[];
   bank_slip?: { digitable_line?: string } | null;
   pix?: { qrcode_text?: string } | null;
+  financial_return_dates?: IuguReturnDate[] | null;
+};
+
+/**
+ * Parcela da liberação financeira (quando o dinheiro cai na conta). Campos
+ * conferidos na conta da escola: status "pending" ou "done", advanced indica
+ * antecipação, executed_date é quando foi liberada.
+ */
+type IuguReturnDate = {
+  installment?: number;
+  return_date?: string;
+  status?: string;
+  amount_cents?: number;
+  taxes_cents?: number;
+  advanced?: boolean;
+  advance_fee_cents?: number | null;
+  executed_date?: string | null;
+  executed_date_iso?: string | null;
 };
 
 type IuguSubitem = { id?: string; description?: string; price_cents?: number; quantity?: number; recurrent?: boolean };
@@ -114,6 +132,35 @@ function textResult(data: unknown) {
   return { content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] };
 }
 
+function releasesOut(inv: IuguInvoice) {
+  const parcels = inv.financial_return_dates ?? [];
+  return parcels.map((p) => ({
+    parcela: p.installment ?? null,
+    de: parcels.length,
+    previstaPara: p.return_date ?? null,
+    valorLiquido: toReais(p.amount_cents),
+    taxas: toReais(p.taxes_cents),
+    liberada: p.status === "done",
+    liberadaEm: (p.executed_date_iso ?? p.executed_date ?? null)?.slice(0, 10) ?? null,
+    antecipada: !!p.advanced,
+    taxaAntecipacao: toReais(p.advance_fee_cents ?? null),
+  }));
+}
+
+function releaseSummary(inv: IuguInvoice) {
+  const parcels = inv.financial_return_dates ?? [];
+  if (!parcels.length) return null;
+  const pend = parcels.filter((p) => p.status !== "done");
+  const proxima = pend.map((p) => p.return_date ?? "").filter(Boolean).sort()[0] ?? null;
+  return {
+    parcelas: parcels.length,
+    liberadas: parcels.length - pend.length,
+    aLiberar: toReais(pend.reduce((a, p) => a + (p.amount_cents ?? 0), 0)),
+    proximaLiberacao: proxima,
+    antecipada: parcels.some((p) => p.advanced),
+  };
+}
+
 function invoiceOut(inv: IuguInvoice, full = false) {
   const vencida = inv.status === "pending" && !!inv.due_date && inv.due_date < today();
   const base = {
@@ -133,6 +180,7 @@ function invoiceOut(inv: IuguInvoice, full = false) {
     formasAceitas: inv.payable_with,
     pagaCom: inv.paid ?? null,
     url: inv.secure_url,
+    liberacao: releaseSummary(inv),
   };
   if (!full) return base;
   return {
@@ -146,6 +194,7 @@ function invoiceOut(inv: IuguInvoice, full = false) {
     })),
     linhaDigitavel: inv.bank_slip?.digitable_line ?? null,
     pixCopiaECola: inv.pix?.qrcode_text ?? null,
+    liberacoes: releasesOut(inv),
   };
 }
 
@@ -192,8 +241,23 @@ function paymentSummary(c: IuguCustomer | null) {
   };
 }
 
+/**
+ * Na escola (dez/2026), 12 das 200 assinaturas não suspensas tinham a próxima
+ * cobrança vencida há mais de 90 dias (9 há mais de um ano): pararam de cobrar
+ * sem ser suspensas. Elas viram "parada", para "ativa" querer dizer cobrando.
+ */
+const STALE_DAYS = 45;
+
+function subscriptionStatus(s: IuguSubscription): "suspensa" | "parada" | "ativa" | "inativa" {
+  if (s.suspended) return "suspensa";
+  if (s.active === false) return "inativa";
+  const limit = new Date(Date.now() - STALE_DAYS * 864e5).toISOString().slice(0, 10);
+  if (s.expires_at && s.expires_at.slice(0, 10) < limit) return "parada";
+  return "ativa";
+}
+
 function subscriptionOut(s: IuguSubscription, full = false) {
-  const status = s.suspended ? "suspensa" : s.active ? "ativa" : "inativa";
+  const status = subscriptionStatus(s);
   const valorCents =
     s.price_cents ??
     (s.subitems ?? []).filter((i) => i.recurrent !== false).reduce((acc, i) => acc + (i.price_cents ?? 0) * (i.quantity ?? 1), 0);
@@ -571,7 +635,7 @@ export function registerTools(server: McpServer) {
     {
       title: "Ler fatura (Nossa)",
       description:
-        "Lê uma fatura completa (itens, linha digitável, PIX copia-e-cola, URL). Aceita o id, a URL da fatura ou o order_id.",
+        "Lê uma fatura completa (itens, linha digitável, PIX copia-e-cola, URL) e, se paga, a liberação financeira por parcela: data prevista em que o dinheiro cai na conta, valor líquido, taxas, se já foi liberada (e quando) e se foi antecipada. Aceita o id, a URL da fatura ou o order_id.",
       inputSchema: { ref: z.string().min(1).describe("Id, URL da fatura ou order_id") },
       annotations: READ,
     },
@@ -679,6 +743,88 @@ export function registerTools(server: McpServer) {
     },
   );
 
+  server.registerTool(
+    "get_nossa_month",
+    {
+      title: "Recebido e a receber no mês (Nossa)",
+      description:
+        "Liberações financeiras do iugu da escola Nossa no mês: quanto já caiu na conta (liberado) e quanto ainda vai cair (a liberar), parcela por parcela, a partir das faturas pagas nos 13 meses anteriores. Mostra cliente, data do pagamento, data prevista de liberação, parcela, valor líquido e se foi antecipada. Como o get_iugu_month do DSM. Lento: 20 a 60s.",
+      inputSchema: {
+        month: z.number().int().min(1).max(12),
+        year: z.number().int().min(2021).max(2100),
+        include_items: z.boolean().default(true).describe("false = só os totais"),
+      },
+      annotations: READ,
+    },
+    async ({ month, year, include_items }) => {
+      const pad = (n: number) => String(n).padStart(2, "0");
+      const prefix = `${year}-${pad(month)}`;
+      const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+      const from = new Date(Date.UTC(year, month - 1 - 13, 1)).toISOString().slice(0, 10);
+      const to = `${prefix}-${pad(lastDay)}`;
+      const { items: invoices, truncated } = await iuguList<IuguInvoice>(
+        "/v1/invoices",
+        { status_filter: "paid", paid_at_from: from, paid_at_to: to, "sortBy[paid_at]": "asc" },
+        { max: 10000 },
+      );
+      const today = new Date().toISOString().slice(0, 10);
+      type Row = {
+        cliente: string;
+        fatura: string;
+        pagaEm: string | null;
+        liberaEm: string;
+        parcela: string;
+        valorLiquido: number;
+        antecipada: boolean;
+        metodo: string | null;
+      };
+      const liberado: Row[] = [];
+      const aLiberar: Row[] = [];
+      let liberadoCents = 0;
+      let aLiberarCents = 0;
+      let pendentesComDataPassada = 0;
+      for (const inv of invoices) {
+        const parcels = inv.financial_return_dates ?? [];
+        for (const p of parcels) {
+          const rd = (p.return_date ?? "").slice(0, 10);
+          if (!rd.startsWith(prefix)) continue;
+          const cents = p.amount_cents ?? 0;
+          const row: Row = {
+            cliente: inv.customer_name || inv.payer_name || inv.email || "(sem nome)",
+            fatura: inv.id,
+            pagaEm: (inv.paid_at ?? "").slice(0, 10) || null,
+            liberaEm: rd,
+            parcela: `${p.installment ?? 1}/${parcels.length}`,
+            valorLiquido: toReais(cents) ?? 0,
+            antecipada: !!p.advanced,
+            metodo: inv.paid ?? (Array.isArray(inv.payable_with) ? inv.payable_with.join(",") : inv.payable_with ?? null),
+          };
+          if (p.status === "done") {
+            liberadoCents += cents;
+            liberado.push(row);
+          } else {
+            if (rd < today) pendentesComDataPassada++;
+            aLiberarCents += cents;
+            aLiberar.push(row);
+          }
+        }
+      }
+      const byDate = (a: Row, b: Row) => a.liberaEm.localeCompare(b.liberaEm);
+      liberado.sort(byDate);
+      aLiberar.sort(byDate);
+      return textResult({
+        month,
+        year,
+        liberado: { total: toReais(liberadoCents), parcelas: liberado.length, ...(include_items ? { items: liberado } : {}) },
+        aLiberar: { total: toReais(aLiberarCents), parcelas: aLiberar.length, ...(include_items ? { items: aLiberar } : {}) },
+        pendentesComDataPassada,
+        faturasPagasVarridas: invoices.length,
+        pagasDesde: from,
+        truncado: truncated,
+      });
+    },
+  );
+
   // ===== Assinaturas e planos =====
 
   server.registerTool(
@@ -686,9 +832,12 @@ export function registerTools(server: McpServer) {
     {
       title: "Listar assinaturas (Nossa)",
       description:
-        "Lista TODAS as assinaturas do iugu da escola Nossa (ativas e suspensas): status, plano, valor, próxima cobrança, cliente. A listagem simples do iugu devolve só uma parte (corta em 49 e nunca passa de 200), então o conector varre por janelas de data de criação desde 2021 e filtra status, plano e busca do lado dele. Leva de 20 a 60s. check_invoices=true confere também com as assinaturas citadas nas faturas dos últimos `months` meses (mais lento). Com include_payment_method=true consulta também o cliente de cada assinatura devolvida, para dizer se há cartão/forma padrão (mais lento).",
+        "Lista TODAS as assinaturas do iugu da escola Nossa: status (ativa = cobrando; parada = não suspensa, mas sem cobrar há mais de 45 dias; suspensa; inativa), plano, valor, próxima cobrança, cliente. A listagem simples do iugu devolve só uma parte (corta em 49 e nunca passa de 200), então o conector varre por janelas de data de criação desde 2021 e filtra status, plano e busca do lado dele. Leva de 20 a 60s. check_invoices=true confere também com as assinaturas citadas nas faturas dos últimos `months` meses (mais lento). Com include_payment_method=true consulta também o cliente de cada assinatura devolvida, para dizer se há cartão/forma padrão (mais lento).",
       inputSchema: {
-        status: z.enum(["ativa", "suspensa"]).optional(),
+        status: z
+          .enum(["ativa", "parada", "suspensa", "inativa"])
+          .optional()
+          .describe("ativa = cobrando; parada = não suspensa mas próxima cobrança vencida há mais de 45 dias; suspensa; inativa"),
         customer_id: z.string().optional(),
         plan_identifier: z.string().optional(),
         query: z.string().optional().describe("Busca livre (nome, e-mail, plano, id)"),
@@ -718,8 +867,7 @@ export function registerTools(server: McpServer) {
         );
       }
       if (plan_identifier) subs = subs.filter((s) => s.plan_identifier === plan_identifier);
-      if (status === "ativa") subs = subs.filter((s) => !s.suspended);
-      if (status === "suspensa") subs = subs.filter((s) => s.suspended);
+      if (status) subs = subs.filter((s) => subscriptionStatus(s) === status);
       subs.sort((x, y) => (x.expires_at ?? "9999").localeCompare(y.expires_at ?? "9999"));
       const filtradas = subs.length;
       subs = subs.slice(start, start + max);
