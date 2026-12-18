@@ -10,6 +10,7 @@ import {
   toCents,
   toReais,
 } from "./iugu-api.js";
+import { cached, invalidate, HOUR, MIN } from "./cache.js";
 
 /**
  * Ferramentas de acesso total ao iugu da ESCOLA NOSSA: faturas, assinaturas, planos,
@@ -483,6 +484,49 @@ async function getCustomerWithMethods(id: string): Promise<IuguCustomer> {
   return c;
 }
 
+// ---------- caches (ver cache.ts) ----------
+
+const SWEEP_TTL = { freshMs: 10 * MIN, staleMs: 6 * HOUR };
+
+/** Todas as assinaturas da escola, varridas uma vez e filtradas em memória. */
+function allSubscriptions() {
+  return cached("subs:all", SWEEP_TTL, () => iuguSweepByCreatedAt<IuguSubscription>("/v1/subscriptions", {}));
+}
+
+/** Todos os clientes da escola, idem. */
+function allCustomers() {
+  return cached("cust:all", SWEEP_TTL, () => iuguSweepByCreatedAt<IuguCustomer>("/v1/customers", {}));
+}
+
+/** Faturas pagas numa janela de pagamento (base do get_nossa_month). */
+function paidInvoices(from: string, to: string) {
+  return cached(`paid:${from}|${to}`, { freshMs: 15 * MIN, staleMs: 6 * HOUR }, () =>
+    iuguList<IuguInvoice>(
+      "/v1/invoices",
+      { status_filter: "paid", paid_at_from: from, paid_at_to: to, "sortBy[paid_at]": "asc" },
+      { max: 10000 },
+    ),
+  );
+}
+
+function monthWindow(year: number, month: number) {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const prefix = `${year}-${pad(month)}`;
+  const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  const from = new Date(Date.UTC(year, month - 1 - 13, 1)).toISOString().slice(0, 10);
+  return { prefix, from, to: `${prefix}-${pad(lastDay)}` };
+}
+
+/** Aquece os caches ao subir e periodicamente, para ninguém esperar a varredura. */
+export async function warmCaches() {
+  const t0 = Date.now();
+  const now = new Date();
+  const w = monthWindow(now.getUTCFullYear(), now.getUTCMonth() + 1);
+  const results = await Promise.allSettled([allSubscriptions(), allCustomers(), paidInvoices(w.from, w.to)]);
+  const falhas = results.filter((r) => r.status === "rejected").length;
+  console.log(`[cache] aquecido em ${Date.now() - t0}ms${falhas ? `, ${falhas} falha(s)` : ""}`);
+}
+
 /**
  * Todas as assinaturas, pela varredura por data de criação (ver
  * iuguSweepByCreatedAt): a listagem simples do iugu corta em 49 na escola, e
@@ -501,11 +545,12 @@ async function discoverSubscriptions({
   months: number;
   maxReads: number;
 }) {
-  const sweep = await iuguSweepByCreatedAt<IuguSubscription>("/v1/subscriptions", { customer_id });
-  const byId = new Map(sweep.items.map((s) => [s.id, s]));
+  const sweep = await allSubscriptions();
+  const items = customer_id ? sweep.value.items.filter((s) => s.customer_id === customer_id) : sweep.value.items;
+  const byId = new Map(items.map((s) => [s.id, s]));
   const fontes: Record<string, unknown> = {
-    varreduraPorDataDeCriacao: sweep.items.length,
-    chamadasAoIugu: sweep.calls,
+    varreduraPorDataDeCriacao: sweep.value.items.length,
+    cacheIdadeSeg: sweep.fromCache ? sweep.ageSec : 0,
   };
   if (!checkInvoices) return { items: [...byId.values()], fontes };
 
@@ -757,16 +802,10 @@ export function registerTools(server: McpServer) {
       annotations: READ,
     },
     async ({ month, year, include_items }) => {
-      const pad = (n: number) => String(n).padStart(2, "0");
-      const prefix = `${year}-${pad(month)}`;
-      const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
-      const from = new Date(Date.UTC(year, month - 1 - 13, 1)).toISOString().slice(0, 10);
-      const to = `${prefix}-${pad(lastDay)}`;
-      const { items: invoices, truncated } = await iuguList<IuguInvoice>(
-        "/v1/invoices",
-        { status_filter: "paid", paid_at_from: from, paid_at_to: to, "sortBy[paid_at]": "asc" },
-        { max: 10000 },
-      );
+      const { prefix, from } = monthWindow(year, month);
+      const w = monthWindow(year, month);
+      const paid = await paidInvoices(w.from, w.to);
+      const { items: invoices, truncated } = paid.value;
       const today = new Date().toISOString().slice(0, 10);
       type Row = {
         cliente: string;
@@ -821,6 +860,7 @@ export function registerTools(server: McpServer) {
         faturasPagasVarridas: invoices.length,
         pagasDesde: from,
         truncado: truncated,
+        cacheIdadeSeg: paid.fromCache ? paid.ageSec : 0,
       });
     },
   );
@@ -961,6 +1001,7 @@ export function registerTools(server: McpServer) {
       const s = await iuguRequest<IuguSubscription>("POST", "/v1/subscriptions", {
         body: { ...rest, subitems: subitemsBody(subitems) },
       });
+      invalidate("subs:");
       return textResult({ criada: true, subscription: subscriptionOut(s, true) });
     },
   );
@@ -991,6 +1032,7 @@ export function registerTools(server: McpServer) {
       }
       if (!s) throw new Error("Nada para alterar.");
       subCache.delete(id);
+      invalidate("subs:");
       return textResult({ alterada: true, subscription: subscriptionOut(s, true) });
     },
   );
@@ -1007,6 +1049,7 @@ export function registerTools(server: McpServer) {
     async ({ id }) => {
       const s = await iuguRequest<IuguSubscription>("POST", `/v1/subscriptions/${id}/suspend`);
       subCache.delete(id);
+      invalidate("subs:");
       return textResult({ suspensa: !!s.suspended, subscription: subscriptionOut(s) });
     },
   );
@@ -1022,6 +1065,7 @@ export function registerTools(server: McpServer) {
     async ({ id }) => {
       const s = await iuguRequest<IuguSubscription>("POST", `/v1/subscriptions/${id}/activate`);
       subCache.delete(id);
+      invalidate("subs:");
       return textResult({ ativa: !s.suspended, subscription: subscriptionOut(s) });
     },
   );
@@ -1038,11 +1082,21 @@ export function registerTools(server: McpServer) {
       annotations: READ,
     },
     async ({ query, max, start }) => {
-      const res = await iuguSweepByCreatedAt<IuguCustomer>("/v1/customers", { query });
-      const all = res.items.sort((a, b) => (b.created_at ?? "").localeCompare(a.created_at ?? ""));
+      const res = await allCustomers();
+      let all = [...res.value.items].sort((a, b) => (b.created_at ?? "").localeCompare(a.created_at ?? ""));
+      if (query) {
+        const q = query.trim().toLowerCase();
+        const digits = q.replace(/\D/g, "");
+        all = all.filter(
+          (c) =>
+            [c.name, c.email, c.id].some((f) => (f ?? "").toLowerCase().includes(q)) ||
+            (digits.length >= 3 && (c.cpf_cnpj ?? "").replace(/\D/g, "").includes(digits)),
+        );
+      }
       return textResult({
         count: Math.min(max, Math.max(all.length - start, 0)),
         total: all.length,
+        cacheIdadeSeg: res.fromCache ? res.ageSec : 0,
         haMais: start + max < all.length,
         customers: all.slice(start, start + max).map((c) => {
           const { formasPagamento, endereco, ...rest } = customerOut(c);
@@ -1076,6 +1130,7 @@ export function registerTools(server: McpServer) {
     },
     async (args) => {
       const c = await iuguRequest<IuguCustomer>("POST", "/v1/customers", { body: args });
+      invalidate("cust:");
       return textResult({ criado: true, customer: customerOut(c) });
     },
   );
@@ -1090,6 +1145,7 @@ export function registerTools(server: McpServer) {
     },
     async ({ id, ...args }) => {
       const c = await iuguRequest<IuguCustomer>("PUT", `/v1/customers/${id}`, { body: args });
+      invalidate("cust:");
       return textResult({ alterado: true, customer: customerOut(c) });
     },
   );
@@ -1107,6 +1163,7 @@ export function registerTools(server: McpServer) {
       await iuguRequest("PUT", `/v1/customers/${customer_id}`, {
         body: { default_payment_method_id: payment_method_id },
       });
+      invalidate("cust:");
       return textResult(customerOut(await getCustomerWithMethods(customer_id)));
     },
   );
@@ -1129,6 +1186,7 @@ export function registerTools(server: McpServer) {
       const pm = await iuguRequest<IuguPaymentMethod>("POST", `/v1/customers/${customer_id}/payment_methods`, {
         body: { token, description, set_as_default },
       });
+      invalidate("cust:");
       return textResult({ vinculado: true, paymentMethod: paymentMethodOut(pm, set_as_default ? pm.id : null) });
     },
   );

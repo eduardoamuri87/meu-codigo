@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import express, { type Request, type Response } from "express";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { registerTools } from "./tools.js";
+import { registerTools, warmCaches } from "./tools.js";
 
 /**
  * Conector MCP do iugu da escola Nossa.
@@ -66,4 +66,10 @@ if (!process.env.IUGU_API_TOKEN) console.warn("[nossa-iugu] IUGU_API_TOKEN não 
 
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`[nossa-iugu] ouvindo na porta ${PORT}`);
+  // Varreduras do iugu levam de 20 a 60s: aquece ao subir e a cada 20 min,
+  // para as ferramentas responderem do cache (ver cache.ts).
+  if (process.env.IUGU_API_TOKEN) {
+    void warmCaches();
+    setInterval(() => void warmCaches(), 20 * 60_000).unref();
+  }
 });

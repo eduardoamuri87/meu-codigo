@@ -43,6 +43,11 @@ Lições do DSM e da própria escola:
   `/v1/subscriptions/:id` por 51 minutos (HTTP 429, `Retry-After: 3070`). Por isso leituras pelo id
   são poucas, uma por vez, com cache de 12h, e no primeiro 429 o conector para e diz quando libera.
 - Em `/v1/customers` o `totalItems` é o tamanho da página, não o total; o conector não confia nele.
+- **Cache:** assinaturas, clientes e faturas pagas (base do `get_nossa_month`) ficam em memória
+  (`src/cache.ts`). Até 10 min (15 para faturas) respondem direto; depois disso, até 6h, respondem
+  na hora e atualizam em segundo plano. O servidor aquece tudo ao subir e a cada 20 min. Buscas por
+  nome, CPF, cliente ou status filtram o cache, sem ir ao iugu. Escritas feitas por este conector
+  descartam o cache afetado; mudanças feitas direto no painel do iugu aparecem em até ~10 min.
 - Cartão salvo só existe se o cliente marcar "Usar este cartão de crédito em cobranças futuras"
   ao pagar uma fatura.
 
