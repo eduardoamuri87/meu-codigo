@@ -1,594 +1,934 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { iugu, IuguError, toCents } from "./iugu.js";
+import {
+  iuguList,
+  iuguRequest,
+  mapLimit,
+  parseInvoiceRef,
+  toCents,
+  toReais,
+} from "./iugu-api.js";
 
-const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "formato YYYY-MM-DD");
+/**
+ * Ferramentas de acesso total ao iugu da ESCOLA NOSSA: faturas, assinaturas, planos,
+ * clientes e formas de pagamento. Mesmas ferramentas do conector do DSM no amuri-money, com nomes _nossa_:
+ * valores em reais, fatura aceita id/URL/order_id, "cancelar assinatura"
+ * suspende (reversível), e não há reembolso nem exclusão definitiva.
+ */
+
+// ---------- tipos da API (só o que usamos) ----------
+
+type IuguItem = { id?: string; description?: string; quantity?: number; price_cents?: number };
+
+type IuguInvoice = {
+  id: string;
+  status?: string;
+  due_date?: string;
+  created_at_iso?: string;
+  created_at?: string;
+  paid_at?: string | null;
+  total_cents?: number;
+  total_paid_cents?: number;
+  email?: string;
+  customer_id?: string | null;
+  customer_name?: string | null;
+  payer_name?: string | null;
+  secure_url?: string;
+  payable_with?: string | string[];
+  order_id?: string | null;
+  subscription_id?: string | null;
+  installments?: number | null;
+  paid?: string;
+  items?: IuguItem[];
+  bank_slip?: { digitable_line?: string } | null;
+  pix?: { qrcode_text?: string } | null;
+};
+
+type IuguSubitem = { id?: string; description?: string; price_cents?: number; quantity?: number; recurrent?: boolean };
+
+type IuguSubscription = {
+  id: string;
+  suspended?: boolean;
+  active?: boolean;
+  in_trial?: boolean | null;
+  plan_identifier?: string | null;
+  plan_name?: string | null;
+  price_cents?: number;
+  expires_at?: string | null;
+  cycled_at?: string | null;
+  created_at?: string;
+  customer_id?: string;
+  customer_name?: string;
+  customer_email?: string;
+  payable_with?: string | string[];
+  credits_based?: boolean;
+  subitems?: IuguSubitem[];
+  recent_invoices?: { id: string; due_date?: string; status?: string; total?: string }[] | null;
+};
+
+type IuguPaymentMethod = {
+  id: string;
+  description?: string;
+  item_type?: string;
+  data?: { brand?: string; display_number?: string; holder_name?: string; month?: number; year?: number };
+};
+
+type IuguCustomer = {
+  id: string;
+  name?: string;
+  email?: string;
+  cpf_cnpj?: string | null;
+  phone_prefix?: string | null;
+  phone?: string | null;
+  notes?: string | null;
+  cc_emails?: string | null;
+  created_at?: string;
+  default_payment_method_id?: string | null;
+  payment_methods?: IuguPaymentMethod[];
+  zip_code?: string | null;
+  street?: string | null;
+  number?: string | null;
+  district?: string | null;
+  city?: string | null;
+  state?: string | null;
+  complement?: string | null;
+};
+
+type IuguPlan = {
+  id: string;
+  name?: string;
+  identifier?: string;
+  interval?: number;
+  interval_type?: string;
+  payable_with?: string | string[];
+  prices?: { currency?: string; value_cents?: number }[];
+};
+
+// ---------- formatação ----------
+
+const today = () => new Date().toISOString().slice(0, 10);
 
 function textResult(data: unknown) {
   return { content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] };
 }
 
-function errorResult(e: unknown) {
-  const msg = e instanceof Error ? e.message : String(e);
-  return { isError: true, content: [{ type: "text" as const, text: msg }] };
-}
-
-/** Envolve o handler para que erros do iugu voltem como texto legível para o Claude. */
-function safe<A>(fn: (args: A) => Promise<unknown>) {
-  return async (args: A) => {
-    try {
-      return textResult(await fn(args));
-    } catch (e) {
-      return errorResult(e);
-    }
+function invoiceOut(inv: IuguInvoice, full = false) {
+  const vencida = inv.status === "pending" && !!inv.due_date && inv.due_date < today();
+  const base = {
+    id: inv.id,
+    status: inv.status,
+    vencida,
+    vencimento: inv.due_date,
+    criadaEm: inv.created_at_iso ?? inv.created_at,
+    pagaEm: inv.paid_at ?? null,
+    valor: toReais(inv.total_cents),
+    valorPago: toReais(inv.total_paid_cents),
+    cliente: inv.customer_name || inv.payer_name || null,
+    email: inv.email,
+    customer_id: inv.customer_id ?? null,
+    subscription_id: inv.subscription_id ?? null,
+    order_id: inv.order_id ?? null,
+    formasAceitas: inv.payable_with,
+    pagaCom: inv.paid ?? null,
+    url: inv.secure_url,
   };
-}
-
-const READ = { readOnlyHint: true, openWorldHint: true } as const;
-const WRITE = { readOnlyHint: false, destructiveHint: false, openWorldHint: true } as const;
-const DESTRUCTIVE = { readOnlyHint: false, destructiveHint: true, openWorldHint: true } as const;
-
-// ---------- resumos para listas (as respostas cruas do iugu são enormes) ----------
-
-type Obj = Record<string, any>;
-type ListResp = { totalItems?: number; items?: Obj[] };
-
-const reais = (cents: unknown) => (typeof cents === "number" ? cents / 100 : null);
-
-function invoiceSummary(i: Obj) {
+  if (!full) return base;
   return {
-    id: i.id,
-    status: i.status,
-    vencimento: i.due_date,
-    valor: reais(i.total_cents),
-    pago: reais(i.total_paid_cents),
-    pago_em: i.paid_at ?? null,
-    metodo: i.payable_with,
-    cliente: i.payer_name || i.customer_name || null,
-    email: i.email,
-    customer_id: i.customer_id ?? null,
-    subscription_id: i.subscription_id ?? null,
-    order_id: i.order_id ?? null,
-    url: i.secure_url,
-    criada_em: i.created_at_iso ?? i.created_at,
+    ...base,
+    parcelas: inv.installments ?? null,
+    itens: (inv.items ?? []).map((i) => ({
+      id: i.id,
+      descricao: i.description,
+      quantidade: i.quantity,
+      preco: toReais(i.price_cents),
+    })),
+    linhaDigitavel: inv.bank_slip?.digitable_line ?? null,
+    pixCopiaECola: inv.pix?.qrcode_text ?? null,
   };
 }
 
-function subscriptionSummary(s: Obj) {
+function paymentMethodOut(pm: IuguPaymentMethod, defaultId?: string | null) {
   return {
-    id: s.id,
-    ativa: s.active,
-    suspensa: s.suspended,
-    plano: s.plan_identifier ?? s.plan_name ?? null,
-    valor: reais(s.price_cents),
-    vence_em: s.expires_at,
-    cliente: s.customer_name,
-    email: s.customer_email,
-    customer_id: s.customer_id,
-    metodo: s.payable_with,
-    criada_em: s.created_at,
+    id: pm.id,
+    descricao: pm.description,
+    tipo: pm.item_type,
+    bandeira: pm.data?.brand ?? null,
+    final: pm.data?.display_number ?? null,
+    titular: pm.data?.holder_name ?? null,
+    validade: pm.data?.month && pm.data?.year ? `${String(pm.data.month).padStart(2, "0")}/${pm.data.year}` : null,
+    padrao: !!defaultId && pm.id === defaultId,
   };
 }
 
-function customerSummary(c: Obj) {
+function customerOut(c: IuguCustomer, methods?: IuguPaymentMethod[]) {
+  const pms = methods ?? c.payment_methods ?? [];
   return {
     id: c.id,
     nome: c.name,
     email: c.email,
-    cpf_cnpj: c.cpf_cnpj ?? null,
-    telefone: c.phone ? `${c.phone_prefix ?? ""} ${c.phone}`.trim() : null,
-    criado_em: c.created_at,
+    cpfCnpj: c.cpf_cnpj ?? null,
+    telefone: c.phone ? `${c.phone_prefix ?? ""}${c.phone}` : null,
+    criadoEm: c.created_at,
+    endereco: c.zip_code
+      ? { cep: c.zip_code, rua: c.street, numero: c.number, bairro: c.district, cidade: c.city, uf: c.state, complemento: c.complement }
+      : null,
+    emailsEmCopia: c.cc_emails ?? null,
+    observacoes: c.notes ?? null,
+    formaPagamentoPadraoId: c.default_payment_method_id ?? null,
+    temFormaPagamentoPadrao: !!c.default_payment_method_id,
+    formasPagamento: pms.map((pm) => paymentMethodOut(pm, c.default_payment_method_id)),
   };
 }
 
-function listResult(resp: ListResp, map: (o: Obj) => unknown, start: number) {
-  const items = resp.items ?? [];
+function paymentSummary(c: IuguCustomer | null) {
+  if (!c) return null;
+  const def = (c.payment_methods ?? []).find((pm) => pm.id === c.default_payment_method_id);
   return {
-    total: resp.totalItems ?? items.length,
-    start,
-    retornados: items.length,
-    items: items.map(map),
+    temFormaPagamentoPadrao: !!c.default_payment_method_id,
+    temCartao: (c.payment_methods ?? []).some((pm) => pm.item_type === "credit_card"),
+    formaPadrao: def ? paymentMethodOut(def, c.default_payment_method_id) : null,
   };
 }
 
-// ---------- schemas reutilizados ----------
+function subscriptionOut(s: IuguSubscription, full = false) {
+  const status = s.suspended ? "suspensa" : s.active ? "ativa" : "inativa";
+  const valorCents =
+    s.price_cents ??
+    (s.subitems ?? []).filter((i) => i.recurrent !== false).reduce((acc, i) => acc + (i.price_cents ?? 0) * (i.quantity ?? 1), 0);
+  const base = {
+    id: s.id,
+    status,
+    emTrial: s.in_trial ?? false,
+    plano: s.plan_name ?? null,
+    planoIdentificador: s.plan_identifier ?? null,
+    valor: toReais(valorCents),
+    proximaCobranca: s.expires_at ?? null,
+    ultimoCiclo: s.cycled_at ?? null,
+    formasAceitas: s.payable_with,
+    cliente: s.customer_name,
+    email: s.customer_email,
+    customer_id: s.customer_id,
+  };
+  if (!full) return base;
+  return {
+    ...base,
+    criadaEm: s.created_at,
+    baseadaEmCreditos: s.credits_based ?? false,
+    subitens: (s.subitems ?? []).map((i) => ({
+      id: i.id,
+      descricao: i.description,
+      preco: toReais(i.price_cents),
+      quantidade: i.quantity,
+      recorrente: i.recurrent,
+    })),
+    faturasRecentes: s.recent_invoices ?? [],
+  };
+}
+
+// ---------- schemas de entrada compartilhados ----------
 
 const payableWith = z
   .array(z.enum(["all", "credit_card", "bank_slip", "pix"]))
-  .optional()
-  .describe("Formas de pagamento aceitas. Omitido = padrão da conta iugu.");
+  .min(1)
+  .describe("Formas aceitas: all, credit_card, bank_slip (boleto), pix.");
+
+const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use AAAA-MM-DD");
 
 const invoiceItem = z.object({
   description: z.string().min(1),
-  quantity: z.number().int().positive().default(1),
-  price: z.number().positive().describe("Preço unitário em reais (ex.: 450.00)"),
+  quantity: z.number().int().min(1).default(1),
+  price: z.number().positive().describe("Preço unitário em reais, ex. 199.90"),
 });
-
-const address = z
-  .object({
-    zip_code: z.string(),
-    street: z.string(),
-    number: z.string(),
-    district: z.string().optional(),
-    city: z.string().optional(),
-    state: z.string().optional(),
-    complement: z.string().optional(),
-    country: z.string().optional(),
-  })
-  .optional();
 
 const payer = z
   .object({
-    name: z.string(),
-    cpf_cnpj: z.string(),
-    email: z.string().email().optional(),
+    name: z.string().optional(),
+    cpf_cnpj: z.string().optional(),
+    email: z.string().optional(),
     phone_prefix: z.string().optional(),
     phone: z.string().optional(),
-    address,
-  })
-  .optional()
-  .describe("Dados do pagador. Necessário para boleto registrado/Pix quando não há customer_id com CPF.");
-
-const customVariables = z
-  .array(z.object({ name: z.string(), value: z.string() }))
-  .optional();
-
-const subitem = z.object({
-  description: z.string().min(1),
-  quantity: z.number().int().positive().default(1),
-  price: z.number().describe("Preço unitário em reais"),
-  recurrent: z.boolean().default(true).describe("true = cobra em todo ciclo; false = só na próxima fatura"),
-});
-
-const mapItems = (items: z.infer<typeof invoiceItem>[]) =>
-  items.map((it) => ({ description: it.description, quantity: it.quantity, price_cents: toCents(it.price) }));
-
-const mapSubitems = (items: z.infer<typeof subitem>[]) =>
-  items.map((it) => ({
-    description: it.description,
-    quantity: it.quantity,
-    price_cents: toCents(it.price),
-    recurrent: it.recurrent,
-  }));
-
-const paging = {
-  limit: z.number().int().min(1).max(100).default(50),
-  start: z.number().int().min(0).default(0).describe("Offset para paginar"),
-};
-
-export function registerTools(server: McpServer) {
-  // =====================================================================
-  // FATURAS — leitura
-  // =====================================================================
-
-  server.registerTool(
-    "list_invoices",
-    {
-      title: "Listar faturas",
-      description:
-        "Lista faturas do iugu da escola Nossa, mais recentes primeiro. Filtros opcionais por status, cliente, período de criação, vencimento ou pagamento, e busca livre (`query`: nome, e-mail, etc.). Valores em reais.",
-      inputSchema: {
-        ...paging,
-        status: z
-          .enum(["pending", "paid", "canceled", "draft", "partially_paid", "refunded", "expired", "in_protest", "chargeback", "in_analysis", "externally_paid"])
-          .optional(),
-        customer_id: z.string().optional(),
-        query: z.string().optional().describe("Busca livre (nome, e-mail, id)"),
-        created_from: date.optional(),
-        created_to: date.optional(),
-        due_from: date.optional(),
-        due_to: date.optional(),
-        paid_from: date.optional(),
-        paid_to: date.optional(),
-      },
-      annotations: READ,
-    },
-    safe(async (a) => {
-      const resp = await iugu<ListResp>("GET", "/v1/invoices", {
-        query: {
-          limit: a.limit,
-          start: a.start,
-          status_filter: a.status,
-          customer_id: a.customer_id,
-          query: a.query,
-          created_at_from: a.created_from,
-          created_at_to: a.created_to,
-          due_date_from: a.due_from,
-          due_date_to: a.due_to,
-          paid_at_from: a.paid_from,
-          paid_at_to: a.paid_to,
-          "sortBy[created_at]": "desc",
-        },
-      });
-      return listResult(resp, invoiceSummary, a.start);
-    }),
-  );
-
-  server.registerTool(
-    "get_invoice",
-    {
-      title: "Buscar fatura pelo código",
-      description:
-        "Busca uma fatura pelo código. Aceita o id da fatura (32 caracteres hex, o que aparece na URL faturas.iugu.com/<código>), a URL completa da fatura, ou o order_id/referência; se não achar pelo id, procura pela busca livre. Retorna a fatura completa (itens, pagador, histórico, Pix/boleto).",
-      inputSchema: {
-        code: z.string().min(1).describe("Id da fatura, URL da fatura, ou order_id"),
-      },
-      annotations: READ,
-    },
-    safe(async ({ code }) => {
-      // Aceita URL colada (https://faturas.iugu.com/<id>-<suffix>)
-      let id = code.trim();
-      const m = id.match(/([0-9A-Fa-f]{32})/);
-      if (m) id = m[1].toUpperCase();
-
-      try {
-        return await iugu("GET", `/v1/invoices/${encodeURIComponent(id)}`);
-      } catch (e) {
-        if (!(e instanceof IuguError) || e.status !== 404) throw e;
-      }
-      const resp = await iugu<ListResp>("GET", "/v1/invoices", { query: { query: code.trim(), limit: 20 } });
-      const items = resp.items ?? [];
-      if (items.length === 0) return { encontrada: false, mensagem: `Nenhuma fatura encontrada para "${code}".` };
-      if (items.length === 1) return iugu("GET", `/v1/invoices/${items[0].id}`);
-      return { encontrada: true, multiplas: true, items: items.map(invoiceSummary) };
-    }),
-  );
-
-  // =====================================================================
-  // FATURAS — escrita
-  // =====================================================================
-
-  server.registerTool(
-    "create_invoice",
-    {
-      title: "Criar fatura",
-      description:
-        "Cria uma fatura no iugu da escola Nossa. O iugu envia o e-mail de cobrança ao cliente (a menos que `ignore_due_email`). Preços em reais. Confirme os dados com o usuário antes de chamar.",
-      inputSchema: {
-        email: z.string().email(),
-        due_date: date,
-        items: z.array(invoiceItem).min(1),
-        customer_id: z.string().optional().describe("Vincula a um cliente iugu existente"),
-        payable_with: payableWith,
-        payer,
-        order_id: z.string().optional().describe("Referência interna (única)"),
-        discount: z.number().nonnegative().optional().describe("Desconto em reais"),
-        fines: z.boolean().optional().describe("Cobrar multa por atraso"),
-        late_payment_fine: z.number().optional().describe("Multa por atraso em % (ex.: 2)"),
-        per_day_interest: z.boolean().optional().describe("Juros de 1% a.m. pro rata"),
-        max_installments: z.number().int().min(1).max(12).optional().describe("Máximo de parcelas no cartão"),
-        ignore_due_email: z.boolean().optional(),
-        custom_variables: customVariables,
-      },
-      annotations: WRITE,
-    },
-    safe(async (a) =>
-      iugu("POST", "/v1/invoices", {
-        body: {
-          email: a.email,
-          due_date: a.due_date,
-          items: mapItems(a.items),
-          customer_id: a.customer_id,
-          payable_with: a.payable_with,
-          payer: a.payer,
-          order_id: a.order_id,
-          discount_cents: a.discount === undefined ? undefined : toCents(a.discount),
-          fines: a.fines,
-          late_payment_fine: a.late_payment_fine,
-          per_day_interest: a.per_day_interest,
-          max_installments_value: a.max_installments,
-          ignore_due_email: a.ignore_due_email,
-          custom_variables: a.custom_variables,
-        },
-      }),
-    ),
-  );
-
-  server.registerTool(
-    "update_invoice",
-    {
-      title: "Alterar fatura (rascunho)",
-      description:
-        "Altera uma fatura. O iugu só permite alterar faturas em rascunho (draft). Para mudar vencimento ou valor de uma fatura já emitida (pending), use `duplicate_invoice` (segunda via). Campos omitidos ficam como estão. Se `items` for enviado, substitui os itens.",
-      inputSchema: {
-        id: z.string().min(1),
-        email: z.string().email().optional(),
-        due_date: date.optional(),
-        items: z.array(invoiceItem).optional(),
-        payable_with: payableWith,
-        payer,
-        discount: z.number().nonnegative().optional(),
-        custom_variables: customVariables,
-      },
-      annotations: WRITE,
-    },
-    safe(async (a) =>
-      iugu("PUT", `/v1/invoices/${encodeURIComponent(a.id)}`, {
-        body: {
-          email: a.email,
-          due_date: a.due_date,
-          items: a.items ? mapItems(a.items) : undefined,
-          payable_with: a.payable_with,
-          payer: a.payer,
-          discount_cents: a.discount === undefined ? undefined : toCents(a.discount),
-          custom_variables: a.custom_variables,
-        },
-      }),
-    ),
-  );
-
-  server.registerTool(
-    "duplicate_invoice",
-    {
-      title: "Gerar segunda via de fatura",
-      description:
-        "Gera a segunda via de uma fatura pendente ou expirada com novo vencimento (e, opcionalmente, novos itens). O iugu CANCELA a fatura original e cria uma nova — o id muda. É assim que se 'altera' vencimento/valor de fatura já emitida. Confirme com o usuário antes.",
-      inputSchema: {
-        id: z.string().min(1),
-        due_date: date,
-        items: z
-          .array(invoiceItem)
-          .optional()
-          .describe("Itens a ADICIONAR na nova fatura (os originais são mantidos)"),
-        ignore_due_email: z.boolean().optional(),
-        current_fines_option: z.boolean().optional().describe("Incluir multa/juros já devidos"),
-        keep_early_payment_discount: z.boolean().optional(),
-      },
-      annotations: DESTRUCTIVE,
-    },
-    safe(async (a) =>
-      iugu("POST", `/v1/invoices/${encodeURIComponent(a.id)}/duplicate`, {
-        body: {
-          due_date: a.due_date,
-          items: a.items ? mapItems(a.items) : undefined,
-          ignore_due_email: a.ignore_due_email,
-          current_fines_option: a.current_fines_option,
-          keep_early_payment_discount: a.keep_early_payment_discount,
-        },
-      }),
-    ),
-  );
-
-  server.registerTool(
-    "cancel_invoice",
-    {
-      title: "Cancelar fatura",
-      description:
-        "Cancela uma fatura pendente. Não dá para desfazer. Faturas pagas não são canceladas (seria reembolso, que este conector não faz). Confirme com o usuário antes.",
-      inputSchema: { id: z.string().min(1) },
-      annotations: DESTRUCTIVE,
-    },
-    safe(async ({ id }) => iugu("PUT", `/v1/invoices/${encodeURIComponent(id)}/cancel`)),
-  );
-
-  // =====================================================================
-  // ASSINATURAS
-  // =====================================================================
-
-  server.registerTool(
-    "list_subscriptions",
-    {
-      title: "Listar assinaturas",
-      description: "Lista assinaturas do iugu da escola Nossa. Filtros por status, cliente, plano e busca livre.",
-      inputSchema: {
-        ...paging,
-        status: z.enum(["active", "suspended"]).optional(),
-        customer_id: z.string().optional(),
-        plan_identifier: z.string().optional(),
-        query: z.string().optional(),
-      },
-      annotations: READ,
-    },
-    safe(async (a) => {
-      const resp = await iugu<ListResp>("GET", "/v1/subscriptions", {
-        query: {
-          limit: a.limit,
-          start: a.start,
-          status_filter: a.status,
-          customer_id: a.customer_id,
-          plan_identifier: a.plan_identifier,
-          query: a.query,
-          "sortBy[created_at]": "desc",
-        },
-      });
-      return listResult(resp, subscriptionSummary, a.start);
-    }),
-  );
-
-  server.registerTool(
-    "get_subscription",
-    {
-      title: "Consultar assinatura",
-      description: "Retorna uma assinatura completa (plano, subitens, faturas recentes, logs).",
-      inputSchema: { id: z.string().min(1) },
-      annotations: READ,
-    },
-    safe(async ({ id }) => iugu("GET", `/v1/subscriptions/${encodeURIComponent(id)}`)),
-  );
-
-  server.registerTool(
-    "list_plans",
-    {
-      title: "Listar planos",
-      description: "Lista os planos cadastrados no iugu (identificador, valor, intervalo). Útil antes de criar ou trocar o plano de uma assinatura.",
-      inputSchema: { ...paging, query: z.string().optional() },
-      annotations: READ,
-    },
-    safe(async (a) => {
-      const resp = await iugu<ListResp>("GET", "/v1/plans", {
-        query: { limit: a.limit, start: a.start, query: a.query },
-      });
-      return listResult(
-        resp,
-        (p) => ({
-          id: p.id,
-          identificador: p.identifier,
-          nome: p.name,
-          intervalo: `${p.interval} ${p.interval_type}`,
-          valores: (p.prices ?? []).map((pr: Obj) => ({ moeda: pr.currency, valor: reais(pr.value_cents) })),
-          metodo: p.payable_with,
-        }),
-        a.start,
-      );
-    }),
-  );
-
-  server.registerTool(
-    "create_subscription",
-    {
-      title: "Criar assinatura",
-      description:
-        "Cria uma assinatura para um cliente iugu existente (use `create_customer` antes se precisar). Informe `plan_identifier` (veja `list_plans`) e/ou `subitems`. Gera cobrança conforme o plano. Confirme com o usuário antes.",
-      inputSchema: {
-        customer_id: z.string().min(1),
-        plan_identifier: z.string().optional(),
-        expires_at: date.optional().describe("Data da primeira cobrança"),
-        subitems: z.array(subitem).optional(),
-        payable_with: z.enum(["all", "credit_card", "bank_slip", "pix"]).optional(),
-        only_on_charge_success: z.boolean().optional().describe("Só cria se a primeira cobrança no cartão passar"),
-        ignore_due_email: z.boolean().optional(),
-        suspend_on_invoice_expired: z.boolean().optional(),
-        custom_variables: customVariables,
-      },
-      annotations: WRITE,
-    },
-    safe(async (a) => {
-      if (!a.plan_identifier && !a.subitems?.length) {
-        throw new Error("Informe plan_identifier ou subitems.");
-      }
-      return iugu("POST", "/v1/subscriptions", {
-        body: {
-          customer_id: a.customer_id,
-          plan_identifier: a.plan_identifier,
-          expires_at: a.expires_at,
-          subitems: a.subitems ? mapSubitems(a.subitems) : undefined,
-          payable_with: a.payable_with,
-          only_on_charge_success: a.only_on_charge_success,
-          ignore_due_email: a.ignore_due_email,
-          suspend_on_invoice_expired: a.suspend_on_invoice_expired,
-          custom_variables: a.custom_variables,
-        },
-      });
-    }),
-  );
-
-  server.registerTool(
-    "update_subscription",
-    {
-      title: "Alterar assinatura",
-      description:
-        "Altera uma assinatura: próxima data de cobrança, subitens, forma de pagamento, variáveis. Para trocar de plano use `plan_identifier` (aplica a troca imediatamente via change_plan). Campos omitidos ficam como estão. Confirme com o usuário antes.",
-      inputSchema: {
-        id: z.string().min(1),
-        plan_identifier: z.string().optional().describe("Novo plano (troca imediata)"),
-        expires_at: date.optional().describe("Nova data da próxima cobrança"),
-        subitems: z.array(subitem).optional().describe("Substitui os subitens"),
-        payable_with: z.enum(["all", "credit_card", "bank_slip", "pix"]).optional(),
-        ignore_due_email: z.boolean().optional(),
-        suspend_on_invoice_expired: z.boolean().optional(),
-        custom_variables: customVariables,
-      },
-      annotations: WRITE,
-    },
-    safe(async (a) => {
-      const id = encodeURIComponent(a.id);
-      if (a.plan_identifier) {
-        await iugu("POST", `/v1/subscriptions/${id}/change_plan/${encodeURIComponent(a.plan_identifier)}`);
-      }
-      const body = {
-        expires_at: a.expires_at,
-        subitems: a.subitems ? mapSubitems(a.subitems) : undefined,
-        payable_with: a.payable_with,
-        ignore_due_email: a.ignore_due_email,
-        suspend_on_invoice_expired: a.suspend_on_invoice_expired,
-        custom_variables: a.custom_variables,
-      };
-      const hasFields = Object.values(body).some((v) => v !== undefined);
-      return hasFields
-        ? iugu("PUT", `/v1/subscriptions/${id}`, { body })
-        : iugu("GET", `/v1/subscriptions/${id}`);
-    }),
-  );
-
-  server.registerTool(
-    "cancel_subscription",
-    {
-      title: "Cancelar assinatura",
-      description:
-        "Cancela (suspende) uma assinatura: o iugu para de gerar novas cobranças. Faturas já emitidas continuam valendo — cancele-as com `cancel_invoice` se for o caso. Pode ser revertido com `reactivate_subscription`. Confirme com o usuário antes.",
-      inputSchema: { id: z.string().min(1) },
-      annotations: DESTRUCTIVE,
-    },
-    safe(async ({ id }) => iugu("POST", `/v1/subscriptions/${encodeURIComponent(id)}/suspend`)),
-  );
-
-  server.registerTool(
-    "reactivate_subscription",
-    {
-      title: "Reativar assinatura",
-      description: "Reativa uma assinatura suspensa/cancelada. Pode gerar cobrança imediata se a data já passou.",
-      inputSchema: { id: z.string().min(1) },
-      annotations: WRITE,
-    },
-    safe(async ({ id }) => iugu("POST", `/v1/subscriptions/${encodeURIComponent(id)}/activate`)),
-  );
-
-  // =====================================================================
-  // CLIENTES
-  // =====================================================================
-
-  server.registerTool(
-    "list_customers",
-    {
-      title: "Listar clientes",
-      description: "Lista clientes do iugu da escola Nossa. `query` busca por nome, e-mail ou CPF/CNPJ.",
-      inputSchema: { ...paging, query: z.string().optional() },
-      annotations: READ,
-    },
-    safe(async (a) => {
-      const resp = await iugu<ListResp>("GET", "/v1/customers", {
-        query: { limit: a.limit, start: a.start, query: a.query, "sortBy[created_at]": "desc" },
-      });
-      return listResult(resp, customerSummary, a.start);
-    }),
-  );
-
-  server.registerTool(
-    "get_customer",
-    {
-      title: "Consultar cliente",
-      description: "Retorna um cliente completo (dados, endereço, formas de pagamento salvas).",
-      inputSchema: { id: z.string().min(1) },
-      annotations: READ,
-    },
-    safe(async ({ id }) => iugu("GET", `/v1/customers/${encodeURIComponent(id)}`)),
-  );
-
-  server.registerTool(
-    "create_customer",
-    {
-      title: "Criar cliente",
-      description:
-        "Cria um cliente no iugu da escola Nossa. Antes, use `list_customers` com o e-mail para não duplicar.",
-      inputSchema: {
-        email: z.string().email(),
-        name: z.string().min(1),
-        cpf_cnpj: z.string().optional(),
-        phone_prefix: z.string().optional().describe("DDD, ex.: 11"),
-        phone: z.string().optional(),
-        cc_emails: z.string().optional().describe("E-mails em cópia, separados por vírgula"),
+    address: z
+      .object({
         zip_code: z.string().optional(),
         street: z.string().optional(),
         number: z.string().optional(),
         district: z.string().optional(),
         city: z.string().optional(),
         state: z.string().optional(),
+        country: z.string().optional(),
         complement: z.string().optional(),
-        notes: z.string().optional(),
-        custom_variables: customVariables,
+      })
+      .optional(),
+  })
+  .describe("Dados do pagador (obrigatórios para boleto registrado: nome, CPF/CNPJ e endereço).");
+
+const invoiceFields = {
+  email: z.string().email().optional(),
+  due_date: isoDate.optional().describe("Vencimento, AAAA-MM-DD"),
+  items: z.array(invoiceItem).min(1).optional(),
+  customer_id: z.string().optional(),
+  payable_with: payableWith.optional(),
+  order_id: z.string().optional().describe("Identificador próprio, para achar a fatura depois"),
+  payer: payer.optional(),
+  discount: z.number().min(0).optional().describe("Desconto em reais"),
+  max_installments_value: z.number().int().min(1).max(12).optional().describe("Máximo de parcelas no cartão"),
+  fines: z.boolean().optional().describe("Cobrar multa e juros após o vencimento"),
+  late_payment_fine: z.number().min(0).optional().describe("Multa por atraso, em %"),
+  per_day_interest: z.boolean().optional().describe("Juros de 1% ao mês pro rata"),
+  ensure_workday_due_date: z.boolean().optional(),
+  ignore_due_email: z.boolean().optional().describe("true = não envia e-mail de cobrança"),
+  notes: z.string().optional(),
+};
+
+type InvoiceArgs = {
+  email?: string;
+  due_date?: string;
+  items?: { description: string; quantity: number; price: number }[];
+  customer_id?: string;
+  payable_with?: string[];
+  order_id?: string;
+  payer?: Record<string, unknown>;
+  discount?: number;
+  max_installments_value?: number;
+  fines?: boolean;
+  late_payment_fine?: number;
+  per_day_interest?: boolean;
+  ensure_workday_due_date?: boolean;
+  ignore_due_email?: boolean;
+  notes?: string;
+};
+
+function invoiceBody(a: InvoiceArgs) {
+  return {
+    email: a.email,
+    due_date: a.due_date,
+    items: a.items?.map((i) => ({ description: i.description, quantity: i.quantity, price_cents: toCents(i.price) })),
+    customer_id: a.customer_id,
+    payable_with: a.payable_with,
+    order_id: a.order_id,
+    payer: a.payer,
+    discount_cents: a.discount === undefined ? undefined : toCents(a.discount),
+    max_installments_value: a.max_installments_value,
+    fines: a.fines,
+    late_payment_fine: a.late_payment_fine,
+    per_day_interest: a.per_day_interest,
+    ensure_workday_due_date: a.ensure_workday_due_date,
+    ignore_due_email: a.ignore_due_email,
+    notes: a.notes,
+  };
+}
+
+const customerFields = {
+  name: z.string().optional(),
+  email: z.string().email().optional(),
+  cpf_cnpj: z.string().optional(),
+  phone_prefix: z.string().optional().describe("DDD"),
+  phone: z.string().optional(),
+  cc_emails: z.string().optional().describe("E-mails em cópia, separados por vírgula"),
+  notes: z.string().optional(),
+  zip_code: z.string().optional(),
+  street: z.string().optional(),
+  number: z.string().optional(),
+  district: z.string().optional(),
+  city: z.string().optional(),
+  state: z.string().optional(),
+  complement: z.string().optional(),
+};
+
+const subitem = z.object({
+  id: z.string().optional().describe("Id de um subitem existente (só ao alterar)"),
+  description: z.string().optional(),
+  price: z.number().min(0).optional().describe("Preço em reais"),
+  quantity: z.number().int().min(1).optional(),
+  recurrent: z.boolean().optional().describe("true = cobra em todo ciclo; false = só na próxima fatura"),
+  remove: z.boolean().optional().describe("true = remove o subitem com este id"),
+});
+
+function subitemsBody(items?: z.infer<typeof subitem>[]) {
+  return items?.map((i) => ({
+    id: i.id,
+    description: i.description,
+    price_cents: i.price === undefined ? undefined : toCents(i.price),
+    quantity: i.quantity,
+    recurrent: i.recurrent,
+    _destroy: i.remove ? true : undefined,
+  }));
+}
+
+const listPaging = {
+  max: z.number().int().min(1).max(1000).default(100).describe("Quantos trazer (até 1000)"),
+  start: z.number().int().min(0).default(0).describe("Deslocamento, para paginar"),
+};
+
+const READ = { readOnlyHint: true, openWorldHint: true } as const;
+const WRITE = { readOnlyHint: false, destructiveHint: false, openWorldHint: true } as const;
+const DESTRUCTIVE = { readOnlyHint: false, destructiveHint: true, openWorldHint: true } as const;
+
+// ---------- helpers de busca ----------
+
+async function findInvoice(ref: string): Promise<IuguInvoice> {
+  const id = parseInvoiceRef(ref);
+  if (id) return iuguRequest<IuguInvoice>("GET", `/v1/invoices/${id}`);
+  // Não parece id nem URL: tenta como order_id.
+  const { items } = await iuguList<IuguInvoice>("/v1/invoices", { query: ref }, { max: 100 });
+  const hit = items.filter((i) => i.order_id === ref.trim());
+  if (hit.length === 1) return iuguRequest<IuguInvoice>("GET", `/v1/invoices/${hit[0].id}`);
+  if (hit.length > 1) {
+    throw new Error(`Mais de uma fatura com order_id "${ref}": ${hit.map((h) => h.id).join(", ")}. Use o id.`);
+  }
+  throw new Error(`Fatura "${ref}" não encontrada (aceito id, URL da fatura ou order_id).`);
+}
+
+async function getCustomerWithMethods(id: string): Promise<IuguCustomer> {
+  const [c, pms] = await Promise.all([
+    iuguRequest<IuguCustomer>("GET", `/v1/customers/${id}`),
+    iuguRequest<IuguPaymentMethod[]>("GET", `/v1/customers/${id}/payment_methods`).catch(() => null),
+  ]);
+  if (pms) c.payment_methods = pms;
+  return c;
+}
+
+/**
+ * A listagem /v1/subscriptions da Iugu não devolve todas as assinaturas da
+ * conta (no DSM, em dez/2026, vinham 4 de 8 ativas e nenhuma das suspensas, embora todas
+ * abram pelo id). Então juntamos: a listagem (sem filtro, e com status_filter
+ * active/suspended), mais as assinaturas citadas nas faturas recentes, lidas
+ * uma a uma.
+ */
+async function discoverSubscriptions({ customer_id, months }: { customer_id?: string; months: number }) {
+  const since = new Date();
+  since.setUTCMonth(since.getUTCMonth() - months);
+  const sinceIso = since.toISOString().slice(0, 10);
+
+  const listVariant = (extra: Record<string, string>) =>
+    iuguList<IuguSubscription>("/v1/subscriptions", { customer_id, ...extra }, { max: 5000 })
+      .then((r) => r.items)
+      .catch(() => [] as IuguSubscription[]);
+
+  const [plain, active, suspended, invoices] = await Promise.all([
+    listVariant({}),
+    listVariant({ status_filter: "active" }),
+    listVariant({ status_filter: "suspended" }),
+    iuguList<IuguInvoice>("/v1/invoices", { customer_id, created_at_from: sinceIso }, { max: 5000 }).then(
+      (r) => r.items,
+    ),
+  ]);
+
+  const byId = new Map<string, IuguSubscription>();
+  for (const s of [...plain, ...active, ...suspended]) byId.set(s.id, s);
+  const fromList = byId.size;
+
+  const missing = [
+    ...new Set(invoices.map((i) => i.subscription_id).filter((x): x is string => !!x && !byId.has(x))),
+  ];
+  const fetched = await mapLimit(missing, 8, (id) =>
+    iuguRequest<IuguSubscription>("GET", `/v1/subscriptions/${id}`).catch(() => null),
+  );
+  let falhas = 0;
+  for (const s of fetched) {
+    if (s) byId.set(s.id, s);
+    else falhas++;
+  }
+
+  return {
+    items: [...byId.values()],
+    fontes: {
+      listagemIugu: fromList,
+      faturasVarridas: invoices.length,
+      desdeData: sinceIso,
+      lidasPeloIdDasFaturas: missing.length - falhas,
+      falhasAoLer: falhas,
+    },
+  };
+}
+
+// ---------- registro ----------
+
+export function registerTools(server: McpServer) {
+  // ===== Faturas =====
+
+  server.registerTool(
+    "list_nossa_invoices",
+    {
+      title: "Listar faturas (Nossa)",
+      description:
+        "Lista faturas da iugu da escola Nossa em qualquer status, com filtro por cliente e por data. status 'vencida' = pendente com vencimento já passado. date_field escolhe qual data o intervalo from/to filtra: criação (padrão), pagamento ou vencimento. Valores em reais. A API da Iugu é lenta (10 a 25s por página de 100).",
+      inputSchema: {
+        status: z
+          .enum([
+            "pending",
+            "vencida",
+            "paid",
+            "canceled",
+            "partially_paid",
+            "refunded",
+            "expired",
+            "authorized",
+            "in_protest",
+            "chargeback",
+            "draft",
+            "externally_paid",
+          ])
+          .optional()
+          .describe("pending=pendente, vencida, paid=paga, canceled=cancelada, draft=rascunho etc."),
+        customer_id: z.string().optional(),
+        query: z.string().optional().describe("Busca livre (nome, e-mail, id)"),
+        date_field: z.enum(["created", "paid", "due"]).default("created"),
+        from: isoDate.optional(),
+        to: isoDate.optional(),
+        ...listPaging,
+      },
+      annotations: READ,
+    },
+    async ({ status, customer_id, query, date_field, from, to, max, start }) => {
+      const q: Record<string, string | undefined> = {
+        status_filter: status === "vencida" ? "pending" : status,
+        customer_id,
+        query,
+      };
+      if (date_field === "created") {
+        q.created_at_from = from;
+        q.created_at_to = to;
+        q["sortBy[created_at]"] = "desc";
+      } else if (date_field === "paid") {
+        q.paid_at_from = from;
+        q.paid_at_to = to;
+        q["sortBy[paid_at]"] = "desc";
+      } else {
+        q["sortBy[due_date]"] = "desc";
+      }
+
+      // Vencimento e "vencida" a API não filtra: varremos mais e filtramos aqui.
+      const localFilter = date_field === "due" || status === "vencida";
+      const scan = localFilter ? Math.max(max, 1000) : max;
+      const res = await iuguList<IuguInvoice>("/v1/invoices", q, { max: scan, start });
+      let items = res.items;
+      if (status === "vencida") items = items.filter((i) => !!i.due_date && i.due_date < today());
+      if (date_field === "due") {
+        items = items.filter((i) => (!from || (i.due_date ?? "") >= from) && (!to || (i.due_date ?? "") <= to));
+      }
+      const out = items.slice(0, max).map((i) => invoiceOut(i));
+      const totalValor = out.reduce((acc, i) => acc + (i.valor ?? 0), 0);
+      return textResult({
+        count: out.length,
+        totalValor: +totalValor.toFixed(2),
+        totalNaIugu: localFilter ? undefined : res.totalItems,
+        varridas: localFilter ? res.items.length : undefined,
+        haMais: res.truncated || items.length > max,
+        invoices: out,
+      });
+    },
+  );
+
+  server.registerTool(
+    "get_nossa_invoice",
+    {
+      title: "Ler fatura (Nossa)",
+      description:
+        "Lê uma fatura completa (itens, linha digitável, PIX copia-e-cola, URL). Aceita o id, a URL da fatura ou o order_id.",
+      inputSchema: { ref: z.string().min(1).describe("Id, URL da fatura ou order_id") },
+      annotations: READ,
+    },
+    async ({ ref }) => textResult(invoiceOut(await findInvoice(ref), true)),
+  );
+
+  server.registerTool(
+    "create_nossa_invoice",
+    {
+      title: "Criar fatura (Nossa)",
+      description:
+        "Cria uma fatura na iugu da escola Nossa. Obrigatórios: email, due_date e items (preços em reais). Para vincular a um cliente existente, passe customer_id. Por padrão a Iugu envia o e-mail de cobrança; ignore_due_email=true evita.",
+      inputSchema: {
+        ...invoiceFields,
+        email: z.string().email(),
+        due_date: isoDate.describe("Vencimento, AAAA-MM-DD"),
+        items: z.array(invoiceItem).min(1),
       },
       annotations: WRITE,
     },
-    safe(async (a) => iugu("POST", "/v1/customers", { body: a })),
+    async (args) => {
+      const inv = await iuguRequest<IuguInvoice>("POST", "/v1/invoices", { body: invoiceBody(args) });
+      return textResult({ criada: true, invoice: invoiceOut(inv, true) });
+    },
+  );
+
+  server.registerTool(
+    "update_nossa_invoice",
+    {
+      title: "Alterar fatura (Nossa, rascunho)",
+      description:
+        "Altera uma fatura em rascunho (status draft). A Iugu não deixa alterar fatura já emitida: para mudar o vencimento de uma pendente use duplicate_nossa_invoice (segunda via); para mudar o valor, cancele e crie outra. Passar items substitui os itens.",
+      inputSchema: { ref: z.string().min(1).describe("Id, URL ou order_id"), ...invoiceFields },
+      annotations: WRITE,
+    },
+    async ({ ref, ...args }) => {
+      const cur = await findInvoice(ref);
+      if (cur.status !== "draft") {
+        throw new Error(
+          `A fatura ${cur.id} está "${cur.status}"; só rascunho pode ser alterado. Use duplicate_nossa_invoice para novo vencimento, ou cancele e crie outra.`,
+        );
+      }
+      const body: Record<string, unknown> = invoiceBody(args);
+      if (args.items && cur.items?.length) {
+        // Substitui: remove os itens antigos e põe os novos.
+        body.items = [
+          ...cur.items.map((i) => ({ id: i.id, _destroy: true })),
+          ...(body.items as unknown[]),
+        ];
+      }
+      const inv = await iuguRequest<IuguInvoice>("PUT", `/v1/invoices/${cur.id}`, { body });
+      return textResult({ alterada: true, invoice: invoiceOut(inv, true) });
+    },
+  );
+
+  server.registerTool(
+    "duplicate_nossa_invoice",
+    {
+      title: "Gerar segunda via de fatura (Nossa)",
+      description:
+        "Gera a segunda via de uma fatura pendente ou vencida com novo vencimento. A Iugu CANCELA a fatura original e cria outra, com id e URL novos.",
+      inputSchema: {
+        ref: z.string().min(1).describe("Id, URL ou order_id"),
+        due_date: isoDate.describe("Novo vencimento, AAAA-MM-DD"),
+        ignore_due_email: z.boolean().optional(),
+        current_fines_option: z.boolean().optional().describe("true = inclui multa e juros já acumulados"),
+        keep_early_payment_discount: z.boolean().optional(),
+      },
+      annotations: DESTRUCTIVE,
+    },
+    async ({ ref, ...rest }) => {
+      const cur = await findInvoice(ref);
+      const inv = await iuguRequest<IuguInvoice>("POST", `/v1/invoices/${cur.id}/duplicate`, { body: rest });
+      return textResult({ original: cur.id, originalCancelada: true, novaFatura: invoiceOut(inv, true) });
+    },
+  );
+
+  server.registerTool(
+    "cancel_nossa_invoice",
+    {
+      title: "Cancelar fatura (Nossa)",
+      description: "Cancela uma fatura pendente. Não reembolsa fatura paga (isso fica de fora deste conector).",
+      inputSchema: { ref: z.string().min(1).describe("Id, URL ou order_id") },
+      annotations: DESTRUCTIVE,
+    },
+    async ({ ref }) => {
+      const cur = await findInvoice(ref);
+      const inv = await iuguRequest<IuguInvoice>("PUT", `/v1/invoices/${cur.id}/cancel`);
+      return textResult({ cancelada: inv.status === "canceled", invoice: invoiceOut(inv) });
+    },
+  );
+
+  server.registerTool(
+    "send_nossa_invoice_email",
+    {
+      title: "Reenviar e-mail da fatura (Nossa)",
+      description: "Reenvia ao cliente o e-mail de cobrança da fatura.",
+      inputSchema: { ref: z.string().min(1).describe("Id, URL ou order_id") },
+      annotations: WRITE,
+    },
+    async ({ ref }) => {
+      const cur = await findInvoice(ref);
+      await iuguRequest("POST", `/v1/invoices/${cur.id}/send_email`);
+      return textResult({ enviado: true, id: cur.id, email: cur.email });
+    },
+  );
+
+  // ===== Assinaturas e planos =====
+
+  server.registerTool(
+    "list_nossa_subscriptions",
+    {
+      title: "Listar assinaturas (Nossa)",
+      description:
+        "Lista assinaturas da iugu da escola Nossa: status (ativa/suspensa), plano, valor, próxima cobrança, cliente. A listagem da própria Iugu omite assinaturas, então o conector junta a listagem com as assinaturas citadas nas faturas dos últimos `months` meses, lidas uma a uma (lento: 30 a 90s). Com include_payment_method=true consulta também o cliente de cada assinatura para dizer se há forma de pagamento padrão/cartão vinculado (mais lento: uma consulta por cliente).",
+      inputSchema: {
+        status: z.enum(["ativa", "suspensa"]).optional(),
+        customer_id: z.string().optional(),
+        plan_identifier: z.string().optional(),
+        query: z.string().optional().describe("Busca livre (nome, e-mail)"),
+        include_payment_method: z.boolean().default(false),
+        months: z
+          .number()
+          .int()
+          .min(1)
+          .max(36)
+          .default(13)
+          .describe("Quantos meses de faturas varrer para achar assinaturas que a listagem da Iugu não devolve"),
+        ...listPaging,
+      },
+      annotations: READ,
+    },
+    async ({ status, customer_id, plan_identifier, query, include_payment_method, max, start, months }) => {
+      const found = await discoverSubscriptions({ customer_id, months });
+      let subs = found.items;
+      if (query) {
+        const q = query.toLowerCase();
+        subs = subs.filter((s) =>
+          [s.customer_name, s.customer_email, s.plan_name, s.plan_identifier, s.id].some((f) =>
+            (f ?? "").toLowerCase().includes(q),
+          ),
+        );
+      }
+      if (plan_identifier) subs = subs.filter((s) => s.plan_identifier === plan_identifier);
+      if (status === "ativa") subs = subs.filter((s) => !s.suspended);
+      if (status === "suspensa") subs = subs.filter((s) => s.suspended);
+      subs.sort((x, y) => (x.expires_at ?? "9999").localeCompare(y.expires_at ?? "9999"));
+      const filtradas = subs.length;
+      subs = subs.slice(start, start + max);
+
+      let customers = new Map<string, IuguCustomer | null>();
+      if (include_payment_method) {
+        const ids = [...new Set(subs.map((s) => s.customer_id).filter((x): x is string => !!x))];
+        const got = await mapLimit(ids, 8, (id) => getCustomerWithMethods(id).catch(() => null));
+        customers = new Map(ids.map((id, i) => [id, got[i]]));
+      }
+      const out = subs.map((s) => ({
+        ...subscriptionOut(s),
+        ...(include_payment_method
+          ? { pagamento: paymentSummary(customers.get(s.customer_id ?? "") ?? null) }
+          : {}),
+      }));
+      return textResult({
+        count: out.length,
+        totalFiltradas: filtradas,
+        haMais: start + max < filtradas,
+        fontes: found.fontes,
+        subscriptions: out,
+      });
+    },
+  );
+
+  server.registerTool(
+    "get_nossa_subscription",
+    {
+      title: "Ler assinatura (Nossa)",
+      description:
+        "Lê uma assinatura completa: status, plano, valor, próxima cobrança, subitens, faturas recentes, e a forma de pagamento padrão do cliente (se tem cartão vinculado).",
+      inputSchema: { id: z.string().min(1) },
+      annotations: READ,
+    },
+    async ({ id }) => {
+      const s = await iuguRequest<IuguSubscription>("GET", `/v1/subscriptions/${id}`);
+      const c = s.customer_id ? await getCustomerWithMethods(s.customer_id).catch(() => null) : null;
+      return textResult({ ...subscriptionOut(s, true), pagamento: paymentSummary(c) });
+    },
+  );
+
+  server.registerTool(
+    "list_nossa_plans",
+    {
+      title: "Listar planos (Nossa)",
+      description: "Lista os planos de assinatura do iugu da escola Nossa (identificador, nome, intervalo, preço em reais).",
+      inputSchema: { query: z.string().optional(), ...listPaging },
+      annotations: READ,
+    },
+    async ({ query, max, start }) => {
+      const res = await iuguList<IuguPlan>("/v1/plans", { query }, { max, start });
+      return textResult({
+        count: res.items.length,
+        plans: res.items.map((p) => ({
+          id: p.id,
+          identificador: p.identifier,
+          nome: p.name,
+          intervalo: `${p.interval} ${p.interval_type}`,
+          preco: toReais(p.prices?.find((x) => (x.currency ?? "BRL") === "BRL")?.value_cents),
+          formasAceitas: p.payable_with,
+        })),
+      });
+    },
+  );
+
+  const subscriptionFields = {
+    expires_at: isoDate.optional().describe("Data da próxima cobrança, AAAA-MM-DD"),
+    payable_with: payableWith.optional(),
+    subitems: z.array(subitem).optional(),
+    ignore_due_email: z.boolean().optional(),
+    only_on_charge_success: z.boolean().optional().describe("Só cria/renova se a cobrança no cartão passar"),
+    suspend_on_invoice_expired: z.boolean().optional(),
+    only_charge_on_due_date: z.boolean().optional(),
+  };
+
+  server.registerTool(
+    "create_nossa_subscription",
+    {
+      title: "Criar assinatura (Nossa)",
+      description:
+        "Cria uma assinatura para um cliente existente num plano (use list_nossa_plans e list_nossa_customers). Para cobrar no cartão, o cliente precisa de forma de pagamento padrão (set_nossa_default_payment_method) e payable_with deve incluir credit_card. Cartão só fica salvo se o cliente marcou \"Usar este cartão de crédito em cobranças futuras\" numa fatura.",
+      inputSchema: {
+        customer_id: z.string().min(1),
+        plan_identifier: z.string().min(1),
+        ...subscriptionFields,
+      },
+      annotations: WRITE,
+    },
+    async ({ subitems, ...rest }) => {
+      const s = await iuguRequest<IuguSubscription>("POST", "/v1/subscriptions", {
+        body: { ...rest, subitems: subitemsBody(subitems) },
+      });
+      return textResult({ criada: true, subscription: subscriptionOut(s, true) });
+    },
+  );
+
+  server.registerTool(
+    "update_nossa_subscription",
+    {
+      title: "Alterar assinatura (Nossa)",
+      description:
+        "Altera uma assinatura: próxima cobrança, formas de pagamento, subitens (adicionar, alterar com id, remover com remove=true) e plano. Trocar o plano (plan_identifier) usa o change_plan da Iugu, que vale na hora e pode gerar fatura proporcional.",
+      inputSchema: {
+        id: z.string().min(1),
+        plan_identifier: z.string().optional().describe("Novo plano"),
+        ...subscriptionFields,
+      },
+      annotations: WRITE,
+    },
+    async ({ id, plan_identifier, subitems, ...rest }) => {
+      const body = { ...rest, subitems: subitemsBody(subitems) };
+      const hasBody = Object.values(body).some((v) => v !== undefined);
+      let s: IuguSubscription | null = null;
+      if (hasBody) s = await iuguRequest<IuguSubscription>("PUT", `/v1/subscriptions/${id}`, { body });
+      if (plan_identifier) {
+        s = await iuguRequest<IuguSubscription>(
+          "POST",
+          `/v1/subscriptions/${id}/change_plan/${encodeURIComponent(plan_identifier)}`,
+        );
+      }
+      if (!s) throw new Error("Nada para alterar.");
+      return textResult({ alterada: true, subscription: subscriptionOut(s, true) });
+    },
+  );
+
+  server.registerTool(
+    "cancel_nossa_subscription",
+    {
+      title: "Cancelar (suspender) assinatura (Nossa)",
+      description:
+        "Cancela uma assinatura suspendendo-a: para de gerar cobranças e pode ser reativada com activate_nossa_subscription. Faturas já emitidas continuam valendo (cancele-as com cancel_nossa_invoice se for o caso).",
+      inputSchema: { id: z.string().min(1) },
+      annotations: DESTRUCTIVE,
+    },
+    async ({ id }) => {
+      const s = await iuguRequest<IuguSubscription>("POST", `/v1/subscriptions/${id}/suspend`);
+      return textResult({ suspensa: !!s.suspended, subscription: subscriptionOut(s) });
+    },
+  );
+
+  server.registerTool(
+    "activate_nossa_subscription",
+    {
+      title: "Reativar assinatura (Nossa)",
+      description: "Reativa uma assinatura suspensa. Pode gerar cobrança imediata se a próxima cobrança já passou.",
+      inputSchema: { id: z.string().min(1) },
+      annotations: WRITE,
+    },
+    async ({ id }) => {
+      const s = await iuguRequest<IuguSubscription>("POST", `/v1/subscriptions/${id}/activate`);
+      return textResult({ ativa: !s.suspended, subscription: subscriptionOut(s) });
+    },
+  );
+
+  // ===== Clientes e formas de pagamento =====
+
+  server.registerTool(
+    "list_nossa_customers",
+    {
+      title: "Listar clientes (Nossa)",
+      description: "Lista clientes da iugu da escola Nossa, com busca por nome, e-mail ou CPF/CNPJ.",
+      inputSchema: { query: z.string().optional(), ...listPaging },
+      annotations: READ,
+    },
+    async ({ query, max, start }) => {
+      const res = await iuguList<IuguCustomer>("/v1/customers", { query }, { max, start });
+      return textResult({
+        count: res.items.length,
+        totalNaIugu: res.totalItems,
+        haMais: res.truncated,
+        customers: res.items.map((c) => {
+          const { formasPagamento, endereco, ...rest } = customerOut(c);
+          void formasPagamento;
+          void endereco;
+          return rest;
+        }),
+      });
+    },
+  );
+
+  server.registerTool(
+    "get_nossa_customer",
+    {
+      title: "Ler cliente (Nossa)",
+      description:
+        "Lê um cliente da escola Nossa com dados cadastrais e formas de pagamento (cartões: bandeira, final, validade) e qual é a padrão. Cartão salvo só existe se o cliente marcou \"Usar este cartão de crédito em cobranças futuras\" ao pagar uma fatura.",
+      inputSchema: { id: z.string().min(1) },
+      annotations: READ,
+    },
+    async ({ id }) => textResult(customerOut(await getCustomerWithMethods(id))),
+  );
+
+  server.registerTool(
+    "create_nossa_customer",
+    {
+      title: "Criar cliente (Nossa)",
+      description: "Cria um cliente no iugu da escola Nossa. Obrigatórios: email e name. Antes, procure com list_nossa_customers pelo e-mail para não duplicar.",
+      inputSchema: { ...customerFields, name: z.string().min(1), email: z.string().email() },
+      annotations: WRITE,
+    },
+    async (args) => {
+      const c = await iuguRequest<IuguCustomer>("POST", "/v1/customers", { body: args });
+      return textResult({ criado: true, customer: customerOut(c) });
+    },
+  );
+
+  server.registerTool(
+    "update_nossa_customer",
+    {
+      title: "Alterar cliente (Nossa)",
+      description: "Altera dados cadastrais de um cliente. Só os campos passados mudam.",
+      inputSchema: { id: z.string().min(1), ...customerFields },
+      annotations: WRITE,
+    },
+    async ({ id, ...args }) => {
+      const c = await iuguRequest<IuguCustomer>("PUT", `/v1/customers/${id}`, { body: args });
+      return textResult({ alterado: true, customer: customerOut(c) });
+    },
+  );
+
+  server.registerTool(
+    "set_nossa_default_payment_method",
+    {
+      title: "Definir forma de pagamento padrão (Nossa)",
+      description:
+        "Define qual forma de pagamento já salva no cliente é a padrão. As assinaturas com cartão são cobradas nela. Veja os ids com get_nossa_customer.",
+      inputSchema: { customer_id: z.string().min(1), payment_method_id: z.string().min(1) },
+      annotations: WRITE,
+    },
+    async ({ customer_id, payment_method_id }) => {
+      await iuguRequest("PUT", `/v1/customers/${customer_id}`, {
+        body: { default_payment_method_id: payment_method_id },
+      });
+      return textResult(customerOut(await getCustomerWithMethods(customer_id)));
+    },
+  );
+
+  server.registerTool(
+    "add_nossa_payment_method",
+    {
+      title: "Vincular forma de pagamento ao cliente (Nossa)",
+      description:
+        "Vincula um cartão ao cliente a partir de um token gerado pela Iugu (iugu.js / checkout da Iugu). Este conector nunca recebe número de cartão. O caminho normal é o cliente pagar uma fatura com cartão marcando \"Usar este cartão de crédito em cobranças futuras\": aí o cartão fica salvo e pode virar padrão.",
+      inputSchema: {
+        customer_id: z.string().min(1),
+        token: z.string().min(1).describe("Token de pagamento gerado pela Iugu"),
+        description: z.string().default("Cartão de crédito"),
+        set_as_default: z.boolean().default(true),
+      },
+      annotations: WRITE,
+    },
+    async ({ customer_id, token, description, set_as_default }) => {
+      const pm = await iuguRequest<IuguPaymentMethod>("POST", `/v1/customers/${customer_id}/payment_methods`, {
+        body: { token, description, set_as_default },
+      });
+      return textResult({ vinculado: true, paymentMethod: paymentMethodOut(pm, set_as_default ? pm.id : null) });
+    },
   );
 }

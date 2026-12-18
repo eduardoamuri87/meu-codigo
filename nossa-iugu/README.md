@@ -7,24 +7,32 @@ outro app no Fly, outro token iugu, outra URL. Nada é compartilhado com o amuri
 
 ## Ferramentas
 
-| Ferramenta | O que faz |
-|---|---|
-| `list_invoices` | Lista faturas (filtros: status, cliente, criação, vencimento, pagamento, busca livre) |
-| `get_invoice` | Busca fatura pelo código: id, URL da fatura colada ou order_id |
-| `create_invoice` | Cria fatura (preços em reais) |
-| `update_invoice` | Altera fatura em **rascunho** (limite do próprio iugu) |
-| `duplicate_invoice` | Segunda via com novo vencimento/itens: o iugu cancela a original e cria outra |
-| `cancel_invoice` | Cancela fatura pendente |
-| `list_subscriptions` / `get_subscription` | Consulta assinaturas |
-| `list_plans` | Lista planos (para criar/trocar plano) |
-| `create_subscription` | Cria assinatura para um cliente |
-| `update_subscription` | Altera data de cobrança, subitens, forma de pagamento ou troca o plano |
-| `cancel_subscription` | Cancela (suspende) a assinatura: para de gerar cobranças; reversível |
-| `reactivate_subscription` | Reativa assinatura suspensa |
-| `list_customers` / `get_customer` | Consulta clientes |
-| `create_customer` | Cria cliente |
+As mesmas 20 ferramentas do conector do DSM no amuri-money (`mcp/register-iugu-tools.ts`),
+com nomes `_nossa_` para não confundir quando os dois conectores estiverem ligados.
 
-Fora de propósito: reembolso de fatura paga e exclusão definitiva de assinatura/cliente.
+- **Faturas:** `list_nossa_invoices` (qualquer status, incluindo `vencida`, filtro por cliente e
+  por data de criação, pagamento ou vencimento), `get_nossa_invoice`, `create_nossa_invoice`,
+  `update_nossa_invoice` (só rascunho), `duplicate_nossa_invoice` (segunda via: o iugu cancela a
+  original), `cancel_nossa_invoice`, `send_nossa_invoice_email`. Onde se pede uma fatura, vale o
+  id, a URL da fatura ou o `order_id`.
+- **Assinaturas:** `list_nossa_subscriptions`, `get_nossa_subscription` (com a forma de pagamento
+  padrão do cliente), `list_nossa_plans`, `create_nossa_subscription`, `update_nossa_subscription`
+  (inclui troca de plano), `cancel_nossa_subscription` (suspende, reversível),
+  `activate_nossa_subscription`.
+- **Clientes:** `list_nossa_customers`, `get_nossa_customer` (com cartões salvos),
+  `create_nossa_customer`, `update_nossa_customer`, `set_nossa_default_payment_method`,
+  `add_nossa_payment_method` (só por token gerado pelo iugu, nunca número de cartão).
+
+Valores entram e saem em reais. Reembolso e exclusão definitiva ficaram de fora de propósito.
+
+Lições trazidas do DSM:
+
+- A listagem `/v1/subscriptions` do iugu devolve só parte das assinaturas, e o `status_filter`
+  não é confiável. `list_nossa_subscriptions` junta a listagem com as assinaturas citadas nas
+  faturas dos últimos 13 meses (lidas pelo id) e filtra do lado do conector. Por isso é lenta
+  (30 a 90s). A resposta diz de onde veio cada parte (`fontes`).
+- Cartão salvo só existe se o cliente marcar "Usar este cartão de crédito em cobranças futuras"
+  ao pagar uma fatura.
 
 ## Segredos (nunca no código)
 
