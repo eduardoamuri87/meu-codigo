@@ -388,6 +388,60 @@ async function getCustomerWithMethods(id: string): Promise<IuguCustomer> {
   return c;
 }
 
+/**
+ * A listagem /v1/subscriptions da Iugu não devolve todas as assinaturas da
+ * conta (no DSM vinham 4 de 8 ativas e nenhuma das suspensas, embora todas
+ * abram pelo id). Então juntamos: a listagem (sem filtro, e com status_filter
+ * active/suspended), mais as assinaturas citadas nas faturas recentes, lidas
+ * uma a uma.
+ */
+async function discoverSubscriptions({ customer_id, months }: { customer_id?: string; months: number }) {
+  const since = new Date();
+  since.setUTCMonth(since.getUTCMonth() - months);
+  const sinceIso = since.toISOString().slice(0, 10);
+
+  const listVariant = (extra: Record<string, string>) =>
+    iuguList<IuguSubscription>("/v1/subscriptions", { customer_id, ...extra }, { max: 5000 })
+      .then((r) => r.items)
+      .catch(() => [] as IuguSubscription[]);
+
+  const [plain, active, suspended, invoices] = await Promise.all([
+    listVariant({}),
+    listVariant({ status_filter: "active" }),
+    listVariant({ status_filter: "suspended" }),
+    iuguList<IuguInvoice>("/v1/invoices", { customer_id, created_at_from: sinceIso }, { max: 5000 }).then(
+      (r) => r.items,
+    ),
+  ]);
+
+  const byId = new Map<string, IuguSubscription>();
+  for (const s of [...plain, ...active, ...suspended]) byId.set(s.id, s);
+  const fromList = byId.size;
+
+  const missing = [
+    ...new Set(invoices.map((i) => i.subscription_id).filter((x): x is string => !!x && !byId.has(x))),
+  ];
+  const fetched = await mapLimit(missing, 8, (id) =>
+    iuguRequest<IuguSubscription>("GET", `/v1/subscriptions/${id}`).catch(() => null),
+  );
+  let falhas = 0;
+  for (const s of fetched) {
+    if (s) byId.set(s.id, s);
+    else falhas++;
+  }
+
+  return {
+    items: [...byId.values()],
+    fontes: {
+      listagemIugu: fromList,
+      faturasVarridas: invoices.length,
+      desdeData: sinceIso,
+      lidasPeloIdDasFaturas: missing.length - falhas,
+      falhasAoLer: falhas,
+    },
+  };
+}
+
 // ---------- registro ----------
 
 export function registerIuguTools(server: McpServer) {
@@ -586,34 +640,41 @@ export function registerIuguTools(server: McpServer) {
     {
       title: "Listar assinaturas Iugu",
       description:
-        "Lista assinaturas da Iugu (DSM): status (ativa/suspensa), plano, valor, próxima cobrança, cliente. Com include_payment_method=true consulta também o cliente de cada assinatura para dizer se há forma de pagamento padrão/cartão vinculado (mais lento: uma consulta por cliente).",
+        "Lista assinaturas da Iugu (DSM): status (ativa/suspensa), plano, valor, próxima cobrança, cliente. A listagem da própria Iugu omite assinaturas, então o conector junta a listagem com as assinaturas citadas nas faturas dos últimos `months` meses, lidas uma a uma (lento: 30 a 90s). Com include_payment_method=true consulta também o cliente de cada assinatura para dizer se há forma de pagamento padrão/cartão vinculado (mais lento: uma consulta por cliente).",
       inputSchema: {
         status: z.enum(["ativa", "suspensa"]).optional(),
         customer_id: z.string().optional(),
         plan_identifier: z.string().optional(),
         query: z.string().optional().describe("Busca livre (nome, e-mail)"),
         include_payment_method: z.boolean().default(false),
+        months: z
+          .number()
+          .int()
+          .min(1)
+          .max(36)
+          .default(13)
+          .describe("Quantos meses de faturas varrer para achar assinaturas que a listagem da Iugu não devolve"),
         ...listPaging,
       },
       annotations: READ,
     },
-    async ({ status, customer_id, plan_identifier, query, include_payment_method, max, start }) => {
-      // O status_filter da Iugu não é confiável para assinaturas, e a conta tem
-      // histórico longo de assinaturas suspensas/expiradas. Filtrar só a
-      // primeira página (100) perdia ativas que estavam mais adiante. Quando há
-      // filtro de status ou plano, varre todas as páginas e filtra aqui.
-      const localFilter = !!status || !!plan_identifier;
-      const res = await iuguList<IuguSubscription>(
-        "/v1/subscriptions",
-        { customer_id, query },
-        localFilter ? { max: 5000, start: 0 } : { max, start },
-      );
-      let subs = res.items;
+    async ({ status, customer_id, plan_identifier, query, include_payment_method, max, start, months }) => {
+      const found = await discoverSubscriptions({ customer_id, months });
+      let subs = found.items;
+      if (query) {
+        const q = query.toLowerCase();
+        subs = subs.filter((s) =>
+          [s.customer_name, s.customer_email, s.plan_name, s.plan_identifier, s.id].some((f) =>
+            (f ?? "").toLowerCase().includes(q),
+          ),
+        );
+      }
       if (plan_identifier) subs = subs.filter((s) => s.plan_identifier === plan_identifier);
       if (status === "ativa") subs = subs.filter((s) => !s.suspended);
       if (status === "suspensa") subs = subs.filter((s) => s.suspended);
+      subs.sort((x, y) => (x.expires_at ?? "9999").localeCompare(y.expires_at ?? "9999"));
       const filtradas = subs.length;
-      if (localFilter) subs = subs.slice(start, start + max);
+      subs = subs.slice(start, start + max);
 
       let customers = new Map<string, IuguCustomer | null>();
       if (include_payment_method) {
@@ -629,10 +690,9 @@ export function registerIuguTools(server: McpServer) {
       }));
       return textResult({
         count: out.length,
-        totalFiltradas: localFilter ? filtradas : undefined,
-        varridas: res.items.length,
-        totalNaIugu: res.totalItems,
-        haMais: localFilter ? res.truncated || start + max < filtradas : res.truncated,
+        totalFiltradas: filtradas,
+        haMais: start + max < filtradas,
+        fontes: found.fontes,
         subscriptions: out,
       });
     },
