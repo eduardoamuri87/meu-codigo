@@ -14,6 +14,7 @@ import {
   getIuguMonthTotals,
   listIuguCustomersWithInstallments,
 } from "@/lib/gateways/iugu";
+import { registerIuguTools } from "./register-iugu-tools";
 
 type Txn = "receita" | "despesa";
 
@@ -157,6 +158,8 @@ async function invalidateNextCache(): Promise<void> {
 }
 
 export function registerTools(server: McpServer) {
+  registerIuguTools(server);
+
   server.registerTool(
     "list_transactions",
     {

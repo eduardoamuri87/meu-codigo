@@ -86,3 +86,13 @@ drizzle/             # Migrações geradas
 ## Deploy
 
 Deploy planejado para Vercel + Turso (ver Prompt 9 do plano).
+
+## Conector MCP: Iugu (DSM)
+
+Além dos totais de faturas pagas (`get_iugu_month`, `list_iugu_customers_with_installments`), o conector dá acesso geral à Iugu do DSM (`mcp/register-iugu-tools.ts`, `lib/gateways/iugu-api.ts`):
+
+- **Faturas:** `list_iugu_invoices` (qualquer status, incluindo `vencida`, com filtro por cliente e por data de criação, pagamento ou vencimento), `get_iugu_invoice`, `create_iugu_invoice`, `update_iugu_invoice` (só rascunho), `duplicate_iugu_invoice` (segunda via: a Iugu cancela a original), `cancel_iugu_invoice`, `send_iugu_invoice_email`. Onde se pede uma fatura, vale o id, a URL da fatura ou o `order_id`.
+- **Assinaturas:** `list_iugu_subscriptions`, `get_iugu_subscription` (com a forma de pagamento padrão do cliente), `list_iugu_plans`, `create_iugu_subscription`, `update_iugu_subscription` (inclui troca de plano), `cancel_iugu_subscription` (suspende, reversível), `activate_iugu_subscription`.
+- **Clientes:** `list_iugu_customers`, `get_iugu_customer` (com cartões salvos), `create_iugu_customer`, `update_iugu_customer`, `set_iugu_default_payment_method`, `add_iugu_payment_method` (só por token gerado pela Iugu, nunca número de cartão).
+
+Valores entram e saem em reais. Reembolso e exclusão definitiva ficaram de fora de propósito. O token fica só no secret `IUGU_API_TOKEN` do Fly (`fly secrets set -a amuri-money IUGU_API_TOKEN=...`), nunca no código.
