@@ -4,7 +4,8 @@ import { Deadline, MAX_PAGES, REQUEST_TIMEOUT_MS } from "./http";
 /**
  * Acesso geral à API da Iugu (DSM), usado pelas ferramentas MCP de faturas,
  * assinaturas e clientes. As consultas agregadas do painel (faturas pagas,
- * parcelamentos) continuam em `iugu.ts`, com cache próprio.
+ * parcelamentos) continuam em `iugu.ts`, com cache próprio. O conector da
+ * escola (nossa-iugu/src/iugu-api.ts) tem uma cópia deste arquivo.
  *
  * O token vem só de `IUGU_API_TOKEN`, um secret da hospedagem (Fly). Ele nunca
  * aparece no código nem nas respostas das ferramentas.
@@ -12,7 +13,27 @@ import { Deadline, MAX_PAGES, REQUEST_TIMEOUT_MS } from "./http";
  * Valores entram e saem em reais; a conversão para centavos fica aqui.
  */
 
-const IUGU_BASE = "https://api.iugu.com";
+// IUGU_BASE_URL só existe para testes locais com um iugu falso.
+const IUGU_BASE = process.env.IUGU_BASE_URL ?? "https://api.iugu.com";
+
+/**
+ * O iugu respondeu 429 e não dá para esperar dentro desta chamada. Medido na
+ * escola: depois de ~240 leituras de /v1/subscriptions/:id, Retry-After de
+ * 3070s (51 min) só nesse endpoint; as listagens continuaram respondendo.
+ */
+export class IuguRateLimitError extends Error {
+  constructor(
+    readonly retryAfterSec: number,
+    path: string,
+  ) {
+    super(
+      `Iugu: limite de requests atingido em ${path}. O iugu libera em ~${Math.ceil(retryAfterSec / 60)} min.`,
+    );
+  }
+}
+
+/** Tentativas extras de uma leitura que levou 429 (espera 2, 4, 8, 16s). */
+const RATE_LIMIT_RETRIES = 4;
 
 type Method = "GET" | "POST" | "PUT" | "DELETE";
 type Query = Record<string, string | number | boolean | undefined>;
@@ -41,25 +62,44 @@ export async function iuguRequest<T>(
   };
   if (body !== undefined) headers["Content-Type"] = "application/json";
 
+  // O iugu limita a taxa de requests (HTTP 429, código 0006). Na escola, com
+  // ~240 assinaturas citadas nas faturas, ler todas pelo id estourou o limite.
+  // Leituras esperam e tentam de novo; escritas não, para nunca duplicar nada.
+  const started = Date.now();
   let resp: Response;
-  try {
-    resp = await fetch(url, {
-      method,
-      headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
-      cache: "no-store",
-      signal: AbortSignal.timeout(Math.min(REQUEST_TIMEOUT_MS, budget)),
-    });
-  } catch (e) {
-    if (e instanceof Error && e.name === "TimeoutError") {
-      // Numa escrita, o timeout não garante que a Iugu não aplicou a mudança.
-      const aviso =
-        method === "GET"
-          ? ""
-          : " A operação pode ter sido aplicada mesmo assim: confira antes de repetir.";
-      throw new Error(`Iugu: não respondeu em ${REQUEST_TIMEOUT_MS / 1000}s.${aviso}`);
+  for (let attempt = 0; ; attempt++) {
+    const left = Math.min(REQUEST_TIMEOUT_MS, budget - (Date.now() - started));
+    if (left <= 0) throw new Error("Iugu: orçamento de tempo esgotado.");
+    try {
+      resp = await fetch(url, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+        cache: "no-store",
+        signal: AbortSignal.timeout(left),
+      });
+    } catch (e) {
+      if (e instanceof Error && e.name === "TimeoutError") {
+        // Numa escrita, o timeout não garante que a Iugu não aplicou a mudança.
+        const aviso =
+          method === "GET"
+            ? ""
+            : " A operação pode ter sido aplicada mesmo assim: confira antes de repetir.";
+        throw new Error(`Iugu: não respondeu em ${REQUEST_TIMEOUT_MS / 1000}s.${aviso}`);
+      }
+      throw e;
     }
-    throw e;
+    if (resp.status !== 429 || method !== "GET" || attempt >= RATE_LIMIT_RETRIES) break;
+    const retryAfter = Number(resp.headers.get("retry-after"));
+    const waitMs = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 2000 * 2 ** attempt;
+    await resp.body?.cancel();
+    if (waitMs >= budget - (Date.now() - started)) break;
+    await new Promise((r) => setTimeout(r, waitMs));
+  }
+
+  if (resp.status === 429) {
+    const ra = Number(resp.headers.get("retry-after"));
+    throw new IuguRateLimitError(Number.isFinite(ra) && ra > 0 ? ra : 60, url.pathname);
   }
 
   const text = await resp.text();
@@ -92,7 +132,13 @@ export async function iuguList<T>(
   const first = await page(start, Math.min(pageSize, max));
   const items = [...(first.items ?? [])];
 
-  if (first.totalItems == null) {
+  // Em /v1/customers o iugu devolve em totalItems o tamanho da página, não o
+  // total (limit=1 → totalItems 1). Página cheia com totalItems que não passa
+  // dela = total não confiável: vai página a página como se não houvesse.
+  const firstFull = items.length === Math.min(pageSize, max);
+  const totalUnreliable = first.totalItems != null && firstFull && first.totalItems <= items.length;
+
+  if (first.totalItems == null || totalUnreliable) {
     // Sem totalItems não dá para paralelizar: segue página a página até vir
     // uma incompleta (antes, isso parava na primeira e perdia o resto).
     let last = first.items ?? [];
